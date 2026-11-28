@@ -195,6 +195,10 @@ MASK = re.compile(
     # ``\\makebox[\\linewidth][c]``.  If the brackets are left in prose, a
     # model can drop one and turn a valid document into a TeX syntax error.
     r"\\[A-Za-z@]+\*?(?:\s*" + BRACKET + r")*|\\[^\n]|[{}&#_^~]|"
+    # Protect decimal version numbers embedded in identifiers (for example
+    # ``RoboTwin2.0``), so a translation cannot split the version into two
+    # pieces and move its trailing digit.
+    r"(?<=[\p{L}])[-+]?\d+\.\d+(?:[eE][-+]?\d+)?|"
     r"(?<![\p{L}\d])[-+]?\d+(?:[.,]\d+)*(?:[eE][-+]?\d+)?"
 )
 TOKEN = re.compile(r"\[\[\[T\d+\]\]\]")
@@ -525,6 +529,12 @@ def restore(result, saved, masked=None, pairs=None):
     order = [int(token[4:-3]) for token in TOKEN.findall(result)]
     if sorted(order) != list(range(len(saved))) or not re.search(r"\p{Han}", result):
         raise ValueError("译文缺少中文或 LaTeX 占位符有变动")
+    numeric = {index for index, fragment in enumerate(saved)
+               if re.fullmatch(r"[-+]?\d+(?:[.,]\d+)*(?:[eE][-+]?\d+)?", fragment.strip())}
+    found_numeric = [index for index in order if index in numeric]
+    expected_numeric = [index for index in range(len(saved)) if index in numeric]
+    if found_numeric != expected_numeric:
+        raise ValueError("译文改变了数字或版本号的顺序")
     # Chinese word order may move a formula or citation; grouping syntax must not move.
     # With merged placeholders (`pairs`), a whole \textbf{...} group may move as one
     # unit too, as long as groups stay properly nested.

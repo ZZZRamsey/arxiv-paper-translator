@@ -138,9 +138,18 @@ class TranslationTests(unittest.TestCase):
         translated = enable_xetex_translation(source)
         self.assertIn(r"\ifdefined\pdfinfo\else", translated)
         self.assertIn(r"\ifdefined\pdfpagewidth\else", translated)
+        self.assertIn(r"\pdfoutput=0", translated)
         from paper_translate.cli import xetex_compatible
         self.assertNotIn(r"[pdftex]", xetex_compatible(translated))
         self.assertNotIn(r"{dvips}", xetex_compatible(translated))
+
+    def test_mask_protects_embedded_decimal_versions_and_preserves_numeric_order(self):
+        masked, saved = mask("RoboTwin2.0 compares 96.4 to 88.7.")
+        self.assertIn("2.0", saved)
+        self.assertIn("96.4", saved)
+        self.assertIn("88.7", saved)
+        with self.assertRaises(ValueError):
+            restore("结果 [[[T2]]] 与 [[[T1]]] 相比为 [[[T0]]]。", saved, masked)
 
     def test_bilingual_title_preserves_original_tex_and_short_title(self):
         original = "\\title[Short]{The \\emph{Original}}\n\\begin{document}"
@@ -324,6 +333,7 @@ class PublicationTests(unittest.TestCase):
             args, key = run.call_args.args
             self.assertEqual((args.local, args.model, args.jobs, key),
                              ("http://127.0.0.1:11434", "qwen3.5:9b", 4, ""))
+            self.assertIsNone(args.openai_base_url)
 
     def test_public_defaults_ignore_local_key_and_output(self):
         with patch("sys.argv", ["arxiv-translate", "2503.09516",

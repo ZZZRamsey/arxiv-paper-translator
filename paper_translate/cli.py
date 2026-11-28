@@ -450,7 +450,10 @@ def enable_xetex_translation(tex):
         "\\ifdefined\\ifpdf\\else\\newif\\ifpdf\\pdffalse\\fi\n"
         "\\PassOptionsToPackage{table}{xcolor}\n"
         "\\ifdefined\\pdfinfo\\else\\def\\pdfinfo#1{}\\fi\n"
-        "\\ifdefined\\pdfoutput\\else\\newcount\\pdfoutput\\pdfoutput=1\\fi\n"
+        # Keep the shim false in XeTeX. A value of 1 makes ifpdf/hyperref
+        # mistake XeTeX for pdfTeX and load hpdftex.def, which expects
+        # pdfTeX-only primitives such as \\pdfmajorversion.
+        "\\ifdefined\\pdfoutput\\else\\newcount\\pdfoutput\\pdfoutput=0\\fi\n"
         "\\ifdefined\\pdfpxdimen\\else\\newdimen\\pdfpxdimen\\fi\n"
         "\\ifdefined\\pdfpagewidth\\else\\newdimen\\pdfpagewidth\\fi\n"
         "\\ifdefined\\pdfpageheight\\else\\newdimen\\pdfpageheight\\fi\n"
@@ -947,6 +950,7 @@ def main():
         elif local:
             host = os.getenv("OLLAMA_HOST") or LOCAL_HOST
             args.local = host if "://" in host else "http://" + host
+            args.openai_base_url = None
             args.model = (args.model or os.getenv("OLLAMA_MODEL")
                           or config.get("local_model") or LOCAL_MODEL)
             args.jobs = args.jobs or 4

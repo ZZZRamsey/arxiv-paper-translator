@@ -582,6 +582,12 @@ def restore(result, saved, masked=None, pairs=None):
     # queue retry while still requiring Han text whenever lowercase prose is
     # present.
     source_visible = TOKEN.sub(" ", masked) if masked is not None else ""
+    # TeX dimensions such as ``0em`` are syntax, not English prose. Ignore
+    # them when deciding whether a block must contain Han characters.
+    source_visible = re.sub(
+        r"(?<![A-Za-z])[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:pt|em|ex|cm|mm|bp|sp|pc|mu)\b",
+        " ", source_visible,
+    )
     needs_han = masked is None or bool(re.search(r"[a-z]", source_visible))
     if sorted(order) != list(range(len(saved))) or (needs_han and not re.search(r"\p{Han}", result)):
         raise ValueError("译文缺少中文或 LaTeX 占位符有变动")

@@ -42,6 +42,9 @@ class CounterProtectionTests(unittest.TestCase):
     def test_restore_removes_zero_width_marks_from_model_output(self):
         self.assertEqual(restore('中文\u200b文本', [], 'English text'), '中文文本')
 
+    def test_restore_removes_control_characters_from_model_output(self):
+        self.assertEqual(restore('中文\x10公式\x11文本', [], 'English text'), '中文 公式 文本')
+
     def test_reference_alias_arguments_are_opaque(self):
         masked, saved = mask(r'As shown in \fig{8_main_results} and \eqn{loss}.')
         self.assertEqual(masked, 'As shown in [[[T0]]] and [[[T1]]].')

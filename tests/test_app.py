@@ -106,6 +106,7 @@ class PackagingTests(unittest.TestCase):
                          ["cm-super-t1.enc"])
         self.assertIn(r"\let\pdfcompresslevel\aptPDFsetting", result)
         self.assertEqual(xetex_compatible("\\documentclass{article}\n"), "\\documentclass{article}\n")
+        self.assertNotIn("\u2011", xetex_compatible("non\u2011breaking hyphen"))
 
     def test_pdftex_class_primitives_are_patched_for_xetex(self):
         from paper_translate.cli import patch_pdftex_styles

@@ -603,6 +603,10 @@ def faithful(masked, result):
 def restore(result, saved, masked=None, pairs=None):
     # Small models often lose one bracket where placeholders touch ([[[T3]][[[T4]]]).
     result = DAMAGED_TOKEN.sub(lambda match: f"[[[T{match[1] or match[2]}]]]", result)
+    # PDF extraction and model output can contain C0 control characters (for
+    # example form-feed markers copied from an equation). XeTeX rejects these
+    # as invalid input, so normalize them before the translated TeX is built.
+    result = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", " ", result)
     # Zero-width formatting marks occasionally appear in model output when it
     # copies PDF text. XeTeX treats them as real glyphs and reports missing
     # characters, so remove them before compiling the translated source.

@@ -342,6 +342,10 @@ def patch_numeric_natbib(root):
 
 def xetex_compatible(tex):
     """Neutralize pdfTeX idioms of arXiv templates so XeTeX (Tectonic) can run them."""
+    # Legacy Times/Courier fonts often lack U+2011 even though the ordinary
+    # hyphen is present.  Normalize this prose punctuation before the Unicode
+    # build so it cannot trigger a false missing-character failure.
+    tex = tex.replace("\u2011", "-")
     # fontspec's XeTeX math symbol declarations can collide with the legacy
     # dollar symbol installed by older classes/packages. Let fontspec own it.
     def disable_fontspec_math(match):

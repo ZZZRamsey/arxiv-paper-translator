@@ -159,6 +159,13 @@ def build_once(root, target, log, source=None, engine=None):
     target.mkdir(exist_ok=True, parents=True)
     source = source or root.parent
     engine = engine or detect_engine(source, root)
+    # TeX writes auxiliary files next to each \include/\input path under the
+    # output directory.  Create matching directories up front; otherwise a
+    # valid source such as \include{sections/appendix} fails with
+    # "I can't write ... .aux" in the isolated build.
+    for directory in source.rglob("*"):
+        if directory.is_dir():
+            (target / directory.relative_to(source)).mkdir(parents=True, exist_ok=True)
     if engine == "tectonic":
         engine_args = ["--keep-logs", "--outdir", str(target), "--", root.name]
         working_directory = root.parent
@@ -207,6 +214,14 @@ def build_once(root, target, log, source=None, engine=None):
                 environment["TEXMFHOME"] = str(target)
                 environment["TEXMFVAR"] = str(target / "texmf-var")
                 environment["TEXMFCONFIG"] = str(target / "texmf-config")
+                # XeTeX/fontspec does not search fonts bundled in an arXiv
+                # source tree by default. Expose local TTF/OTF folders so
+                # templates such as AI2's Manrope style compile offline.
+                font_dirs = sorted({str(path.parent) for path in source.rglob("*")
+                                    if path.is_file()
+                                    and path.suffix.lower() in {".ttf", ".otf", ".ttc"}})
+                if font_dirs:
+                    environment["OSFONTDIR"] = os.pathsep.join(font_dirs)
             stream.write(f"\n=== {engine} pass {attempt + 1} ===\n")
             result = execute(command, working_directory, environment,
                              f"{engine} pass {attempt + 1}")
@@ -277,6 +292,18 @@ def add_local_dependencies(directory, root):
 
 def xetex_compatible(tex):
     """Neutralize pdfTeX idioms of arXiv templates so XeTeX (Tectonic) can run them."""
+    # fontspec's XeTeX math symbol declarations can collide with the legacy
+    # dollar symbol installed by older classes/packages. Let fontspec own it.
+    def disable_fontspec_math(match):
+        indent, command, options = match.group(1), match.group(2), match.group(3)
+        values = [item.strip() for item in (options or "").split(",") if item.strip()]
+        if "no-math" not in values:
+            values.append("no-math")
+        return f"{indent}\\{command}[{','.join(values)}]{{fontspec}}"
+    tex = re.sub(
+        r"(?m)^([ \t]*)\\(usepackage|RequirePackage)(?:\[([^\]]*)\])?\{fontspec\}",
+        disable_fontspec_math, tex,
+    )
     tex = re.sub(r"(?m)^([ \t]*)\\RequirePDFTeX\s*$",
                  r"\1% PDFLaTeX guard disabled for the Unicode build", tex)
     tex = re.sub(r"\\RequirePDFTeX\b", lambda _match: r"\relax", tex)
@@ -512,6 +539,53 @@ def patch_xetex_sources(root):
     return changed
 
 
+def patch_local_fontspec(root):
+    """Point fontspec at font files bundled inside an arXiv source tree."""
+    files = [path for path in root.rglob("*")
+             if path.is_file() and path.suffix.lower() in {".ttf", ".otf", ".ttc"}]
+    if not files:
+        return []
+    families = {}
+    for path in files:
+        stem = re.sub(r"-(?:regular|bold|italic|oblique|medium|semibold|light)$", "",
+                      path.stem, flags=re.IGNORECASE)
+        families.setdefault(stem.casefold(), []).append(path)
+    command = re.compile(
+        r"\\(setmainfont|setsansfont|setmonofont)"
+        r"(?P<options>\[[^\]]*\])?\s*\{(?P<name>[^{}]+)\}"
+    )
+    changed = []
+    for path in sorted(root.rglob("*")):
+        if not path.is_file() or path.suffix.lower() not in ROOT_EXTENSIONS | STYLE_EXTENSIONS:
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+
+        def replace(match):
+            if match.group("options"):
+                return match.group(0)
+            name = match.group("name").strip()
+            local = families.get(name.casefold())
+            if not local:
+                return match.group(0)
+            regular = next((item for item in local
+                            if re.search(r"-regular\.", item.name, re.I)), local[0])
+            bold = next((item for item in local
+                         if re.search(r"-bold\.", item.name, re.I)), None)
+            relative = regular.parent.relative_to(root).as_posix()
+            prefix = relative + ("/" if relative else "")
+            extension = regular.suffix.lstrip(".")
+            options = [f"Path={prefix}", f"UprightFont={regular.name}"]
+            if bold:
+                options.append(f"BoldFont={bold.name}")
+            return f"\\{match.group(1)}[{','.join(options)}]{{{name}}}"
+
+        patched = command.sub(replace, text)
+        if patched != text:
+            path.write_text(patched, encoding="utf-8")
+            changed.append(path)
+    return changed
+
+
 def patch_pdftex_styles(root):
     """Make PDFLaTeX-only styles safe for the Unicode XeTeX build."""
     changed = patch_xetex_sources(root)
@@ -628,11 +702,23 @@ def run(args, key):
     else:
         build_source, dependencies = original, {}
     print(f"英文基线编译：{relative_root}", flush=True)
-    requires_pdftex = detect_engine(build_source, build_source / relative_root) == "pdflatex"
-    baseline_engine = "pdflatex" if args.texlive or requires_pdftex else "tectonic"
+    detected_engine = detect_engine(build_source, build_source / relative_root)
+    requires_pdftex = detected_engine == "pdflatex"
+    # Honor templates that explicitly load fontspec: pdfTeX cannot process those styles.
+    if detected_engine in ("pdflatex", "xelatex"):
+        baseline_engine = detected_engine
+    else:
+        baseline_engine = "pdflatex" if args.texlive else "tectonic"
+    baseline_source, baseline_root = build_source, build_source / relative_root
+    if baseline_engine == "xelatex":
+        baseline_source = work / "baseline-source"
+        shutil.copytree(build_source, baseline_source)
+        patch_xetex_sources(baseline_source)
+        patch_local_fontspec(baseline_source)
+        baseline_root = baseline_source / relative_root
     try:
-        baseline, baseline_pages = build(build_source / relative_root, work / "baseline",
-                                         work / "baseline.log", build_source, baseline_engine)
+        baseline, baseline_pages = build(baseline_root, work / "baseline",
+                                         work / "baseline.log", baseline_source, baseline_engine)
     except ValueError:
         if baseline_engine != "tectonic":
             raise
@@ -722,6 +808,7 @@ def run(args, key):
     # XeTeX compatibility pass even when engine detection did not see an
     # explicit \RequirePDFTeX marker in the root document.
     compatibility_patches = patch_xetex_sources(translated)
+    compatibility_patches.extend(patch_local_fontspec(translated))
     if requires_pdftex:
         for path in patch_pdftex_styles(translated):
             if path not in compatibility_patches:

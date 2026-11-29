@@ -683,9 +683,15 @@ class Translator:
                     if self.stop.wait(0.25):
                         raise RuntimeError("当前会话翻译已中断")
                 value = json.loads(response.read_text(encoding="utf-8"))
-                if not isinstance(value, str) or not value.strip():
-                    raise ValueError("当前会话须返回非空 JSON 字符串")
-                return value.strip()
+                if isinstance(value, str) and value.strip():
+                    return value.strip()
+                # Older queue workers wrote the model's JSON payload directly
+                # (for example {"0": "译文"}) instead of wrapping that payload
+                # in a JSON string.  Accept that representation and normalize it
+                # here so a single worker format mistake cannot abort a paper.
+                if isinstance(value, (dict, list)) and value:
+                    return json.dumps(value, ensure_ascii=False)
+                raise ValueError("当前会话须返回非空 JSON 字符串")
             finally:
                 request.unlink(missing_ok=True)
                 response.unlink(missing_ok=True)

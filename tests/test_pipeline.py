@@ -94,6 +94,27 @@ class TranslationTests(unittest.TestCase):
                     model.stop.set()
             self.assertEqual(list(queue.iterdir()), [])
 
+    def test_current_session_normalizes_legacy_object_answer(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            queue = root / "requests"
+            model = Translator("", "current-session", root / "cache", chatgpt=queue)
+            with patch("requests.Session.post", side_effect=AssertionError), ThreadPoolExecutor(1) as worker:
+                pending = worker.submit(model.complete, "Translate this.")
+                try:
+                    deadline = time.monotonic() + 3
+                    while not list(queue.glob("*.request.json")) and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    request, = queue.glob("*.request.json")
+                    response = request.with_name(request.name.replace(".request.", ".response."))
+                    temporary = response.with_suffix(".tmp")
+                    temporary.write_text(json.dumps({"0": "中文译文"}, ensure_ascii=False))
+                    temporary.replace(response)
+                    self.assertEqual(pending.result(timeout=3), '{"0": "中文译文"}')
+                finally:
+                    model.stop.set()
+            self.assertEqual(list(queue.iterdir()), [])
+
     def test_short_name_uses_both_fields_and_caches_validated_answer(self):
         with tempfile.TemporaryDirectory() as temp:
             model = Translator("", "test", Path(temp))
@@ -132,6 +153,15 @@ class TranslationTests(unittest.TestCase):
             changed = patch_pdftex_styles(source)
             self.assertEqual([path.name for path in changed], ["aaai.sty"])
             self.assertEqual(detect_engine(source, root), "tectonic")
+
+    def test_fontspec_templates_use_xelatex_for_baseline(self):
+        with tempfile.TemporaryDirectory() as temp:
+            source = Path(temp)
+            root = source / "main.tex"
+            style = source / "custom.sty"
+            root.write_text("\\documentclass{article}\n\\usepackage{custom}\n", encoding="utf-8")
+            style.write_text("\\RequirePackage{fontspec}\n", encoding="utf-8")
+            self.assertEqual(detect_engine(source, root), "xelatex")
 
     def test_xetex_shims_are_conditional_and_driver_options_are_removed(self):
         source = r"\pdfinfo{ /Title (Paper) }\documentclass{article}\RequirePackage[pdftex]{graphicx}\PassOptionsToPackage{dvips}{xcolor}"

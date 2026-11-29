@@ -33,7 +33,7 @@ def find_executable(name):
 
 
 def detect_engine(source, root=None):
-    """Choose PDFLaTeX for sources that explicitly require pdfTeX."""
+    """Choose a compiler from explicit TeX engine requirements in the source."""
     candidates = [root] if root else []
     if root and root.is_file():
         root_text = root.read_text(encoding="utf-8", errors="replace")
@@ -44,12 +44,17 @@ def detect_engine(source, root=None):
                                  ".cls", ".sty", ".def", ".cfg", ".clo", ".fd",
                                  ".bbx", ".cbx", ".ldf", ".inc",
                              }))
+    wants_xetex = False
     for path in candidates:
         if not path or not path.is_file():
             continue
         text = path.read_text(encoding="utf-8", errors="replace")
         if re.search(r"\\RequirePDFTeX\b|pdfTeX is required", text):
             return "pdflatex"
+        if re.search(r"\\(?:RequirePackage|usepackage)(?:\[[^]]*\])?\{fontspec\}", text):
+            wants_xetex = True
+    if wants_xetex:
+        return "xelatex"
     return "tectonic"
 
 

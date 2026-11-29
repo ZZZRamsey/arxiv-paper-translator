@@ -144,6 +144,13 @@ class CounterProtectionTests(unittest.TestCase):
         result = bilingual_title(original, translated)
         self.assertIn(r'{\large 具身智能规划}\par', result)
 
+    def test_bilingual_icml_title_uses_linebreak_inside_twocolumn_argument(self):
+        original = '\\begin{document}\n\\icmltitle{Original Title}'
+        translated = '\\begin{document}\n\\icmltitle{中文标题}'
+        result = bilingual_title(original, translated)
+        self.assertIn(r'\\ Original Title', result)
+        self.assertNotIn(r'\par\vspace', result)
+
     def test_layout_arguments_restore_tex_punctuation(self):
         original = r"\resizebox{1.0\linewidth}{!}{English prose}"
         translated = r"\resizebox{1.0\linewidth}{！}{中文译文}"

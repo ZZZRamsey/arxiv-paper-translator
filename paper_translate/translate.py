@@ -280,6 +280,13 @@ def bilingual_title(original, translated):
     # first line.  At the end of a title group that ``\\`` is a vertical-mode
     # error once the bilingual title is followed by ``\par``.
     translated_title = re.sub(r"(?:\\\\(?:\s*\[[^\]]*\])?\s*)+$", "", translated_title).rstrip()
+    # ICML puts ``\icmltitle`` inside the optional argument of
+    # ``\twocolumn[...]``. A paragraph break inside that macro makes hyperref's
+    # metadata parser consume the closing bracket as title text, so use a TeX
+    # line break for this template.
+    if re.search(r"\\icmltitle\b", original[:right]):
+        return (translated[:start] + translated_title + r"\\ "
+                + original[left:right].strip() + translated[end:])
     # elsarticle stores the title in ``frontmatter`` and its \title macro does
     # not accept paragraph breaks inside the argument. Use a plain line break
     # for that template; the richer paragraph layout remains appropriate for

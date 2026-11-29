@@ -100,6 +100,7 @@ class PackagingTests(unittest.TestCase):
                          r"\ifnum\pdfoutput=1\relax\fi")
         self.assertEqual(xetex_compatible("\\usepackage[pdftex, final]{graphicx}"), "\\usepackage[ final]{graphicx}")
         self.assertEqual(xetex_compatible("\\usepackage[pdftex]{graphicx}"), "\\usepackage[]{graphicx}")
+
         self.assertEqual(xetex_compatible("\\includegraphics[width=360px, height=2.5px]{a.pdf} 12px wide"),
                          "\\includegraphics[width=360bp, height=2.5bp]{a.pdf} 12px wide")
         self.assertEqual(texcache.missing_files("warning: Could not read encoding file: cm-super-t1.enc\n"),
@@ -107,6 +108,10 @@ class PackagingTests(unittest.TestCase):
         self.assertIn(r"\let\pdfcompresslevel\aptPDFsetting", result)
         self.assertEqual(xetex_compatible("\\documentclass{article}\n"), "\\documentclass{article}\n")
         self.assertNotIn("\u2011", xetex_compatible("non\u2011breaking hyphen"))
+
+    def test_xetex_converts_signed_spacing_px_units(self):
+        from paper_translate.cli import xetex_compatible
+        self.assertIn(r"\vspace{-8bp}", xetex_compatible(r"\vspace{-8px}"))
 
     def test_pdftex_class_primitives_are_patched_for_xetex(self):
         from paper_translate.cli import patch_pdftex_styles

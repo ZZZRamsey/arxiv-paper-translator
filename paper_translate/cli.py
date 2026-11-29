@@ -362,9 +362,9 @@ def xetex_compatible(tex):
                  r"\1% PDFLaTeX guard disabled for the Unicode build", tex)
     tex = re.sub(r"\\RequirePDFTeX\b", lambda _match: r"\relax", tex)
     # px is a pdfTeX-only unit (\pdfpxdimen, 1bp by default): width=360px.
-    tex = re.sub(r"(?<=[=,{])(\d*\.?\d+)px\b", r"\1bp", tex)
+    tex = re.sub(r"(?<=[=,{])([+-]?\d*\.?\d+)px\b", r"\1bp", tex)
     tex = re.sub(
-        r"(\\(?:vskip|hskip|hspace|vspace|rule|kern)\s+)(\d*\.?\d+)px\b",
+        r"(\\(?:vskip|hskip|hspace|vspace|rule|kern)\s+)([+-]?\d*\.?\d+)px\b",
         r"\1\2bp",
         tex,
     )

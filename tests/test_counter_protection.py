@@ -2,7 +2,7 @@ import unittest
 import tempfile
 from pathlib import Path
 from paper_translate.translate import (bilingual_title, title_content,
-                                       validate_structure, Translator)
+                                       validate_structure, Translator, restore)
 from paper_translate.cli import repair_model_tex, xetex_compatible
 from paper_translate.translate import OPAQUE, mask
 from paper_translate.fonts import FONT_FILE, ensure_cjk_font
@@ -28,6 +28,11 @@ class CounterProtectionTests(unittest.TestCase):
         self.assertIn('[[[T4]]]', masked)
         self.assertIn('Attention', masked)
         self.assertIn('[0.58\\linewidth]', saved)
+
+    def test_identifier_only_blocks_do_not_require_han_text(self):
+        source = r'\paragraph{TX-G2.}'
+        masked, saved = mask(source)
+        self.assertEqual(restore(masked, saved, masked), source)
 
     def test_multiline_graphic_options_and_paths_are_opaque(self):
         source = r'''\includegraphics[

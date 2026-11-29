@@ -575,7 +575,15 @@ def restore(result, saved, masked=None, pairs=None):
     # Small models often lose one bracket where placeholders touch ([[[T3]][[[T4]]]).
     result = DAMAGED_TOKEN.sub(lambda match: f"[[[T{match[1] or match[2]}]]]", result)
     order = [int(token[4:-3]) for token in TOKEN.findall(result)]
-    if sorted(order) != list(range(len(saved))) or not re.search(r"\p{Han}", result):
+    # A few valid TeX blocks contain only identifiers, dimensions, numbers, or
+    # opaque commands (for example ``\\paragraph{TX-G2.}`` and an enumerate
+    # list of ``\\texttt{stop}`` labels). They have no prose that can acquire a
+    # Chinese character, so accepting their unchanged text avoids an endless
+    # queue retry while still requiring Han text whenever lowercase prose is
+    # present.
+    source_visible = TOKEN.sub(" ", masked) if masked is not None else ""
+    needs_han = masked is None or bool(re.search(r"[a-z]", source_visible))
+    if sorted(order) != list(range(len(saved))) or (needs_han and not re.search(r"\p{Han}", result)):
         raise ValueError("译文缺少中文或 LaTeX 占位符有变动")
     numeric = {index for index, fragment in enumerate(saved)
                if re.fullmatch(r"[-+]?\d+(?:[.,]\d+)*(?:[eE][-+]?\d+)?", fragment.strip())}

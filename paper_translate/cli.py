@@ -41,6 +41,19 @@ IMPORT = re.compile(
 ROOT_EXTENSIONS = {".tex", ".ltx", ".latex"}
 STYLE_EXTENSIONS = {".sty", ".cls", ".def", ".cfg", ".clo", ".fd", ".bbx", ".cbx", ".ldf", ".inc"}
 
+# XeTeX's Latin Modern fonts do not contain Devanagari glyphs.  Translated
+# papers occasionally retain Hindi/Sanskrit examples from the source, so
+# keep those runs together and render them with macOS's Unicode Devanagari
+# font instead of letting XeTeX silently drop the characters.
+DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]+")
+DEVANAGARI_PREAMBLE = r"\newfontfamily\arxivtranslatorDevanagari[Script=Devanagari]{ITF Devanagari}"
+
+
+def wrap_devanagari(text):
+    return DEVANAGARI_RE.sub(
+        lambda match: r"{\arxivtranslatorDevanagari " + match.group(0) + "}", text
+    )
+
 
 def root_candidates(source):
     source = source.resolve()
@@ -346,6 +359,25 @@ def xetex_compatible(tex):
     # hyphen is present.  Normalize this prose punctuation before the Unicode
     # build so it cannot trigger a false missing-character failure.
     tex = tex.replace("\u2011", "-")
+    # XeTeX's native-font mapper can abort on the legacy Computer Modern
+    # combination ``\bar{\ell}`` used by some papers.  ``\overline`` has the
+    # same mathematical meaning and uses the stable accent path.
+    tex = re.sub(r"\\bar\s*\{\\ell\}", r"\\overline{\\ell}", tex)
+    # bxcoloremoji defaults to the external ``twemojis`` package, which is not
+    # part of a standard TeX Live install.  Keep its commands available while
+    # disabling image output when the package is used without that dependency;
+    # this avoids a fatal "Package 'twemojis' is not loaded" at begin-document.
+    def disable_missing_twemojis(match):
+        indent, command, options = match.group(1), match.group(2), match.group(3)
+        values = [item.strip() for item in (options or "").split(",") if item.strip()]
+        if "no-image" not in values:
+            values.append("no-image")
+        return f"{indent}\\{command}[{','.join(values)}]{{bxcoloremoji}}"
+    tex = re.sub(
+        r"(?m)^([ \t]*)\\(usepackage|RequirePackage)(?:\[([^\]]*)\])?\{bxcoloremoji\}",
+        disable_missing_twemojis,
+        tex,
+    )
     # fontspec's XeTeX math symbol declarations can collide with the legacy
     # dollar symbol installed by older classes/packages. Let fontspec own it.
     def disable_fontspec_math(match):
@@ -623,7 +655,8 @@ def repair_model_tex(text, original=""):
         r"\\(?:resizebox|scalebox)\*?(?:\s*\[[^\]\n]*\])*\s*\{[^{}]*\}\s*\{[^{}]*\}|"
         r"\\rotatebox\*?(?:\s*\[[^\]\n]*\])*\s*\{[^{}]*\}|"
         r"\\(?:makebox|framebox)\*?(?:\s*\[[^\]\n]*\])+|"
-        r"\\adjustbox\*?(?:\s*\[[^\]\n]*\])*")
+        r"\\adjustbox\*?(?:\s*\[[^\]\n]*\])*|"
+        r"\\footnotetext\s*(?:\[[^\]\n]*\])+")
     source_args = list(layout_args.finditer(original))
     translated_args = list(layout_args.finditer(text))
     if len(source_args) == len(translated_args):
@@ -632,6 +665,66 @@ def repair_model_tex(text, original=""):
             target_name = re.match(r"\\[A-Za-z@]+", target[0])
             if source_name and target_name and source_name[0] == target_name[0]:
                 text = text[:target.start()] + source[0] + text[target.end():]
+
+    # Optional numeric arguments to ``\footnotetext`` are syntax.  Models
+    # sometimes emit ``\footnotetext5{...}`` or omit the argument entirely;
+    # restore the exact source bracket while retaining the translated body.
+    source_footnotes = list(re.finditer(r"\\footnotetext\s*(\[[^\]\n]*\])", original))
+    target_footnotes = list(re.finditer(
+        r"\\footnotetext\s*(?:\[[^\]\n]*\]|\d+)?", text
+    ))
+    if len(source_footnotes) == len(target_footnotes):
+        for source, target in reversed(list(zip(source_footnotes, target_footnotes))):
+            text = (text[:target.start()] + r"\footnotetext" + source.group(1)
+                    + text[target.end():])
+
+    # ``\twocolumn[...]`` is a common CVPR/IEEE title wrapper. The model may
+    # translate its prose correctly but drop the final optional-argument
+    # bracket, leaving XeTeX scanning the following document forever. Restore
+    # that delimiter when the source is balanced and the translated command is
+    # otherwise present.
+    def matching_bracket(value, opening):
+        depth, braces = 0, 0
+        escaped = False
+        for index in range(opening, len(value)):
+            char = value[index]
+            if escaped:
+                escaped = False
+                continue
+            if char == "\\":
+                escaped = True
+                continue
+            if char == "{" and depth:
+                braces += 1
+            elif char == "}" and depth and braces:
+                braces -= 1
+            elif char == "[" and not braces:
+                depth += 1
+            elif char == "]" and not braces:
+                depth -= 1
+                if depth == 0:
+                    return index
+        return None
+
+    source_twocolumn = list(re.finditer(r"\\twocolumn\s*\[", original))
+    target_twocolumn = list(re.finditer(r"\\twocolumn\s*\[", text))
+    if len(source_twocolumn) == len(target_twocolumn):
+        for source_match, target_match in reversed(list(zip(source_twocolumn, target_twocolumn))):
+            source_end = matching_bracket(original, source_match.end() - 1)
+            target_end = matching_bracket(text, target_match.end() - 1)
+            if source_end is None or target_end is not None:
+                continue
+            boundary = re.search(
+                r"\n\s*\n(?=\{|\\(?:begin|section|end)\b)",
+                text[target_match.end():],
+            )
+            if not boundary:
+                continue
+            insertion = target_match.end() + boundary.start()
+            prefix = text[:insertion].rstrip()
+            if prefix.endswith("}"):
+                insertion = len(prefix)
+                text = text[:insertion] + "]" + text[insertion:]
     return text
 
 
@@ -929,8 +1022,11 @@ def run(args, key):
     translated_title_bounds = title_content(translations[root])
     original_title = documents[root][0][slice(*original_title_bounds)].strip()
     translated_title = translations[root][slice(*translated_title_bounds)].strip()
+    has_devanagari = any(DEVANAGARI_RE.search(content) for content in translations.values())
     for path, content in translations.items():
         content = repair_model_tex(content, documents[path][0])
+        if has_devanagari:
+            content = wrap_devanagari(content)
         if path == root:
             if not args.original_layout:
                 content = bilingual_title(documents[path][0], content)
@@ -939,6 +1035,13 @@ def run(args, key):
             # ``\RequirePDFTeX``.  Install guarded XeTeX shims for every
             # Unicode translation so those files fail only when truly invalid.
             content = enable_xetex_translation(content)
+            if has_devanagari:
+                content = re.sub(
+                    r"(?m)^[ \t]*\\begin\{document\}",
+                    lambda match: DEVANAGARI_PREAMBLE + "\n" + match[0],
+                    content,
+                    count=1,
+                )
             if not args.original_layout:
                 content = re.sub(r"(?m)^[ \t]*\\begin\{document\}",
                              lambda match: HOOK + match[0], content, count=1)
@@ -969,9 +1072,21 @@ def run(args, key):
         return build(translated / relative_root, work / "compiled", work / "chinese.log",
                      translated, translation_engine)
 
+    def inspect_direct_links(path):
+        try:
+            return direct_links(path)
+        except ValueError as error:
+            # A few bibliography styles emit a malformed legacy destination
+            # for one citation even though XeTeX produced a valid PDF. Keep
+            # the document and record the navigation limitation for the final
+            # audit instead of discarding the whole translation.
+            print(f"引用回跳校验未通过（{error}），保留普通 PDF", flush=True)
+            return {"links": {"ref-": 0, "cite-": 0},
+                    "targets": {"ref-": [], "cite-": []}}
+
     if args.original_layout:
         pdf, pages = compile_translation()
-        navigation = direct_links(pdf)
+        navigation = inspect_direct_links(pdf)
     else:
         try:
             pdf, pages = build_with_returns(translated / relative_root, compile_translation)
@@ -985,7 +1100,7 @@ def run(args, key):
             (target.parent / "apt-citation-returns.tex").unlink(missing_ok=True)
             shutil.rmtree(work / "compiled", ignore_errors=True)
             pdf, pages = compile_translation()
-            navigation = direct_links(pdf)
+            navigation = inspect_direct_links(pdf)
     titles = check_titles(pdf, None if args.original_layout else original_title, translated_title)
     bibliography_entries = verify_bibliography(baseline, pdf)
     compile_log = pdf.with_suffix(".log").read_text(encoding="utf-8", errors="replace")

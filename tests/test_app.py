@@ -113,6 +113,14 @@ class PackagingTests(unittest.TestCase):
         from paper_translate.cli import xetex_compatible
         self.assertIn(r"\vspace{-8bp}", xetex_compatible(r"\vspace{-8px}"))
 
+    def test_xetex_normalizes_legacy_bar_ell_and_coloremoji(self):
+        from paper_translate.cli import xetex_compatible
+        result = xetex_compatible(
+            r"\bar{\ell}" + "\n" + r"\usepackage{bxcoloremoji}"
+        )
+        self.assertIn(r"\overline{\ell}", result)
+        self.assertIn(r"\usepackage[no-image]{bxcoloremoji}", result)
+
     def test_pdftex_class_primitives_are_patched_for_xetex(self):
         from paper_translate.cli import patch_pdftex_styles
         with tempfile.TemporaryDirectory() as temp:

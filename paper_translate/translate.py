@@ -160,6 +160,15 @@ CAPTION = re.compile(
     DEFINITIONS + r"\\(?:captionof\*?\s*" + GROUP + r"|caption\*?)(?:\s*" + BRACKET + r")?\s*"
     + r"\{(?P<body>(?:\\[{}]|[^{}]|" + GROUP + r")*)\}"
 )
+# ``subcaptionbox`` and ``captionbox`` put width/position options *after* the
+# caption group: ``\\subcaptionbox{Caption}[.5\\linewidth]{...}``. The
+# generic command mask only sees brackets immediately after a command, so a
+# model can otherwise drop these brackets and leave an invalid dimension.
+SUBCAPTION_OPTIONS = re.compile(
+    DEFINITIONS + r"\\(?:subcaptionbox|captionbox)\*?\s*" + GROUP
+    + r"(?P<options>(?:\s*" + BRACKET + r")+)"
+)
+BRACKET_ONLY = re.compile(DEFINITIONS + BRACKET)
 # A variant or file name written with escaped underscores (\\textit{Ours\\_clip}) is a label
 # that tables and figures use verbatim; left as prose it costs four placeholders and gets
 # half-translated.
@@ -381,7 +390,20 @@ def mask(text):
         saved.append(match[0])
         return f"[[[T{len(saved) - 1}]]]"
 
-    return MASK.sub(replace, text), saved
+    # Mask post-caption options in their original position while still letting
+    # the caption prose (and labels inside it) go through the normal mask.
+    # Processing spans in order keeps placeholder indices stable.
+    pieces = []
+    cursor = 0
+    for match in SUBCAPTION_OPTIONS.finditer(text):
+        start, end = match.span("options")
+        if start < cursor:
+            continue
+        pieces.append(MASK.sub(replace, text[cursor:start]))
+        pieces.append(BRACKET_ONLY.sub(replace, text[start:end]))
+        cursor = end
+    pieces.append(MASK.sub(replace, text[cursor:]))
+    return "".join(pieces), saved
 
 
 def movable(fragment):

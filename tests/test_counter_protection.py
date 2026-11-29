@@ -22,6 +22,13 @@ class CounterProtectionTests(unittest.TestCase):
         self.assertEqual(masked, '[[[T0]]][[[T1]]]Caption[[[T2]]]')
         self.assertEqual(saved, [r'\makebox[\linewidth][c]', '{', '}'])
 
+    def test_subcaptionbox_post_caption_options_are_opaque(self):
+        source = r'\subcaptionbox{Attention \label{fig:x}}[0.58\linewidth]{Content}'
+        masked, saved = mask(source)
+        self.assertIn('[[[T4]]]', masked)
+        self.assertIn('Attention', masked)
+        self.assertIn('[0.58\\linewidth]', saved)
+
     def test_multiline_graphic_options_and_paths_are_opaque(self):
         source = r'''\includegraphics[
     width=0.32\textwidth

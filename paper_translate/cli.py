@@ -48,7 +48,13 @@ def root_candidates(source):
     for path in sorted(path for path in source.rglob("*")
                        if path.is_file() and path.suffix.lower() in ROOT_EXTENSIONS):
         text = COMMENT.sub("", path.read_text(encoding="utf-8-sig", errors="replace"))
-        if re.search(r"\\document(?:class|style)\b", text) and r"\begin{document}" in text:
+        # A few arXiv packages keep the document class in an imported
+        # preamble. The actual entry point still has \begin{document}; treat
+        # a conventional main.tex as a root even when it does not repeat the
+        # \documentclass command itself.
+        has_document = bool(re.search(r"\\document(?:class|style)\b", text))
+        has_begin = r"\begin{document}" in text
+        if (has_document and has_begin) or (path.name in {"main.tex", "main.ltx", "main.latex"} and has_begin):
             candidates.append(path)
     return candidates
 
@@ -290,6 +296,33 @@ def add_local_dependencies(directory, root):
     return {relative.as_posix(): digest(source.read_bytes()) for source, relative in files}
 
 
+def patch_numeric_natbib(root):
+    """Make common numeric bibliography templates agree with natbib.
+
+    NeurIPS arXiv sources often use ``unsrt`` while their bundled style loads
+    natbib without options. A fresh TeX Live then aborts with
+    ``Bibliography not compatible with author-year citations``. Patch only
+    styles that explicitly load natbib and only when the selected root uses a
+    numeric bibliography style; the original downloaded source remains intact.
+    """
+    root = root.resolve()
+    root_text = root.read_text(encoding="utf-8-sig", errors="replace")
+    if not re.search(r"\\bibliographystyle\s*\{[^}]*(?:unsrt|numeric|num)[^}]*\}", root_text, re.I):
+        return []
+    changed = []
+    for path in sorted(root.parent.rglob("*.sty")):
+        text = path.read_text(encoding="utf-8-sig", errors="replace")
+        patched = re.sub(
+            r"(\\(?:RequirePackage|usepackage))\s*\{natbib\}",
+            r"\1[numbers]{natbib}",
+            text,
+        )
+        if patched != text:
+            path.write_text(patched, encoding="utf-8")
+            changed.append(path.relative_to(root.parent).as_posix())
+    return changed
+
+
 def xetex_compatible(tex):
     """Neutralize pdfTeX idioms of arXiv templates so XeTeX (Tectonic) can run them."""
     # fontspec's XeTeX math symbol declarations can collide with the legacy
@@ -409,6 +442,31 @@ def xetex_compatible(tex):
         return "\n".join([*before, match[0], *after])
     if "% ARXIV_TRANSLATOR_AXESSIBILITY" not in tex:
         tex = axessibility.sub(load_axessibility, tex, count=1)
+    return patch_legacy_xetex_fonts(tex)
+
+
+def patch_legacy_xetex_fonts(tex):
+    """Disable pdfTeX-only bundled font maps when compiling with XeLaTeX."""
+    families = {
+        match[1].split("_", 1)[0]
+        for match in re.finditer(r"\\pdfmapline\s*\{\+([A-Za-z0-9_-]+)", tex)
+    }
+    # XeTeX/dvipdfmx cannot consume pdfTeX's \pdfmapline declarations. The
+    # declarations are optional typography metadata; remove only those lines.
+    tex = re.sub(
+        r"(?m)^[ \t]*\\pdfmapline\s*\{[^\n]*\}\s*\n?",
+        "% ARXIV_TRANSLATOR skipped pdfTeX font map for XeTeX\n",
+        tex,
+    )
+    # If a class selects one of those legacy NFSS families as the roman font,
+    # use TeX Live's physical Latin Modern font instead. Chinese text is
+    # supplied by xeCJK, so this fallback affects only Latin glyphs.
+    for family in families:
+        tex = re.sub(
+            rf"(\\renewcommand\{{\\rmdefault\}}\{{){re.escape(family)}(\}})",
+            r"\1lmr\2",
+            tex,
+        )
     return tex
 
 
@@ -517,6 +575,22 @@ def repair_model_tex(text, original=""):
     text = text.replace(r'\item\textbullet', r'\item[\textbullet]')
     text = text.replace(r'\addcontentsline{目录}{章节}{附录}',
                         r'\addcontentsline{toc}{section}{附录}')
+    # Restore TeX-only layout arguments such as ``!`` and dimensions. Models
+    # sometimes translate punctuation inside them (``{!}`` -> ``{！}``), which
+    # later fails as a missing number. Leave the following content translated.
+    layout_args = re.compile(
+        r"\\(?:resizebox|scalebox)\*?(?:\s*\[[^\]\n]*\])*\s*\{[^{}]*\}\s*\{[^{}]*\}|"
+        r"\\rotatebox\*?(?:\s*\[[^\]\n]*\])*\s*\{[^{}]*\}|"
+        r"\\(?:makebox|framebox)\*?(?:\s*\[[^\]\n]*\])+|"
+        r"\\adjustbox\*?(?:\s*\[[^\]\n]*\])*")
+    source_args = list(layout_args.finditer(original))
+    translated_args = list(layout_args.finditer(text))
+    if len(source_args) == len(translated_args):
+        for source, target in reversed(list(zip(source_args, translated_args))):
+            source_name = re.match(r"\\[A-Za-z@]+", source[0])
+            target_name = re.match(r"\\[A-Za-z@]+", target[0])
+            if source_name and target_name and source_name[0] == target_name[0]:
+                text = text[:target.start()] + source[0] + text[target.end():]
     return text
 
 
@@ -700,7 +774,14 @@ def run(args, key):
         dependencies = add_local_dependencies(args.tex_overlay, (build_source / relative_root).parent)
         print(f"已加载 {len(dependencies)} 个本地 TeX 依赖文件", flush=True)
     else:
-        build_source, dependencies = original, {}
+        # Keep the downloaded source immutable while applying narrowly scoped
+        # compiler compatibility fixes to the isolated build/translation tree.
+        build_source = work / "build-source"
+        shutil.copytree(original, build_source)
+        dependencies = {}
+    patched_natbib = patch_numeric_natbib(build_source / relative_root)
+    if patched_natbib:
+        print("已修复数字参考文献与 natbib 的模板兼容性：" + ", ".join(patched_natbib), flush=True)
     print(f"英文基线编译：{relative_root}", flush=True)
     detected_engine = detect_engine(build_source, build_source / relative_root)
     requires_pdftex = detected_engine == "pdflatex"

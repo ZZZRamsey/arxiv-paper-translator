@@ -133,6 +133,15 @@ PARBOX = r"\\parbox\*?(?:\s*" + BRACKET + r"){0,3}\s*" + GROUP
 MULTIROW = r"\\multirow\*?(?:\s*" + BRACKET + r")*\s*" + GROUP + r"\s*" + GROUP + r"(?:\s*" + BRACKET + r")*"
 INLINE_CODE = r"\\(?:verb|lstinline)\*?(?:\|[^|]*\||\+[^+]*\+|/[^/]*/|![^!]*!)"
 MINTINLINE = r"\\mintinline\*?(?:\s*" + BRACKET + r")*\s*" + GROUP + r"\s*(?:\|[^|]*\||\+[^+]*\+|/[^/]*/|![^!]*!)"
+# TeX layout commands whose leading arguments are syntax, not prose. Keep the
+# dimensions and markers (especially ``!`` in ``\resizebox{...}{!}``) exact,
+# while leaving the final content group available for translation.
+LAYOUT_ARGS = (
+    r"\\(?:resizebox|scalebox)\*?(?:\s*" + BRACKET + r")*\s*" + GROUP + r"\s*" + GROUP + r"|"
+    r"\\rotatebox\*?(?:\s*" + BRACKET + r")*\s*" + GROUP + r"|"
+    r"\\(?:makebox|framebox)\*?(?:\s*" + BRACKET + r")+|"
+    r"\\adjustbox\*?(?:\s*" + BRACKET + r")*"
+)
 SUBFLOAT = r"\\(?:subfloat|subfigure)\*?(?:\s*" + BRACKET + r"){0,2}\s*" + GROUP
 OPAQUE = re.compile(
     DEFINITIONS + r"(?:" + DEFINITION + r"|" + SUBFLOAT + r")|"
@@ -154,6 +163,7 @@ IDENTIFIER = (r"\\(?:textit|textbf|emph|textsc|textsf|textrm)\s*\{[A-Za-z0-9.+-]
 MASK = re.compile(
     DEFINITIONS + r"(?:" + DEFINITION + r"|" + SUBFLOAT + r")|"
     + INLINE_CODE + r"|" + MINTINLINE + r"|"
+    + LAYOUT_ARGS + r"|"
     + NEWTHEOREM + r"|" + LANGUAGE_COMMAND + r"|" + FONT_DEFINITION + r"|"
     r"\\DeclareCaptionType\s*" + GROUP + r"|"
     r"\\(?:theoremstyle|selectlanguage)\*?\s*" + GROUP + r"|"
@@ -236,6 +246,10 @@ def title_content(tex):
     match = TITLE.search(tex, endpos=start.start()) if start else None
     if not match and start:
         match = ICML_TITLE.search(tex, pos=start.end())
+    # Elsevier/elsarticle sources commonly put \title inside frontmatter,
+    # after \begin{document}; accept the first real title there as well.
+    if not match and start:
+        match = TITLE.search(tex, pos=start.end())
     if not match:
         raise ValueError("根 TeX 中找不到可确认的 title{...}")
     left, right = match.span("title")

@@ -3,7 +3,7 @@ import tempfile
 from pathlib import Path
 from paper_translate.translate import (bilingual_title, title_content,
                                        validate_structure, Translator)
-from paper_translate.cli import repair_model_tex
+from paper_translate.cli import repair_model_tex, xetex_compatible
 from paper_translate.translate import OPAQUE, mask
 from paper_translate.fonts import FONT_FILE, ensure_cjk_font
 from paper_translate.zotero import ZoteroLocal
@@ -121,3 +121,20 @@ class CounterProtectionTests(unittest.TestCase):
         translated = '\\title{具身智能规划 \\\\}\n\\begin{document}'
         result = bilingual_title(original, translated)
         self.assertIn(r'{\large 具身智能规划}\par', result)
+
+    def test_layout_arguments_restore_tex_punctuation(self):
+        original = r"\resizebox{1.0\linewidth}{!}{English prose}"
+        translated = r"\resizebox{1.0\linewidth}{！}{中文译文}"
+        self.assertEqual(
+            repair_model_tex(translated, original),
+            r"\resizebox{1.0\linewidth}{!}{中文译文}",
+        )
+
+    def test_xetex_skips_legacy_pdftex_font_maps(self):
+        source = (
+            r"\pdfmapline{+NVIDIASans_Rg < NVIDIA-Sans-Font-TTF/NVIDIASans_Rg.ttf <T1-WGL4.enc}"
+            "\n\\renewcommand{\\rmdefault}{NVIDIASans}\n"
+        )
+        patched = xetex_compatible(source)
+        self.assertNotIn(r"\pdfmapline", patched)
+        self.assertIn(r"\renewcommand{\rmdefault}{lmr}", patched)

@@ -148,8 +148,13 @@ LAYOUT_ARGS = (
     r"\\adjustbox\*?(?:\s*" + BRACKET + r")*"
 )
 SUBFLOAT = r"\\(?:subfloat|subfigure)\*?(?:\s*" + BRACKET + r"){0,2}\s*" + GROUP
+# ``tcolorbox`` keeps layout keys in the optional argument immediately after
+# ``\\begin``.  They are TeX settings rather than prose; leaving them active
+# makes the validator demand Chinese for strings such as ``colback=gray!15``.
+TCOLORBOX_OPTIONS = r"\\begin\{tcolorbox\}\s*" + BRACKET
 OPAQUE = re.compile(
     DEFINITIONS + r"(?:" + DEFINITION + r"|" + SUBFLOAT + r")|"
+    + TCOLORBOX_OPTIONS + r"|"
     + r"(?P<comment>(?<!\\)%[^\n]*)|"
     r"(?P<env>\\begin\{(?P<name>" + ENV + r")\}[\s\S]*?\\end\{\g<name>\})|"
     r"\\(?:author|affiliation|institute|address|email|authorrunning|date|"
@@ -178,6 +183,7 @@ MASK = re.compile(
     DEFINITIONS + r"(?:" + DEFINITION + r"|" + SUBFLOAT + r")|"
     + INLINE_CODE + r"|" + MINTINLINE + r"|"
     + LAYOUT_ARGS + r"|"
+    + TCOLORBOX_OPTIONS + r"|"
     + NEWTHEOREM + r"|" + LANGUAGE_COMMAND + r"|" + FONT_DEFINITION + r"|"
     r"\\DeclareCaptionType\s*" + GROUP + r"|"
     r"\\(?:theoremstyle|selectlanguage)\*?\s*" + GROUP + r"|"
@@ -200,6 +206,10 @@ MASK = re.compile(
     r"\\(?:addcontentsline)\s*" + GROUP + r"\s*" + GROUP + r"|"
     r"\\addtocontents\s*" + GROUP + r"\s*" + GROUP + r"|"
     r"\\(?:hyperlink|hypertarget)\s*" + GROUP + r"|"
+    # Common paper-template aliases whose arguments are reference labels, not
+    # prose. Custom ``\fig{...}`` calls otherwise translate labels such as
+    # ``8_main_results`` and leave undefined references in the PDF.
+    r"\\(?:fig|figs|tab|tabs|eqn|eqns|alg|algs)\s*" + GROUP + r"|"
     r"\\crefrange\s*" + GROUP + r"\s*" + GROUP + r"|"
     r"\\(?:subimport|import|includefrom|inputfrom|subinputfrom)\s*" + GROUP + r"\s*" + GROUP + r"|"
     r"\\(?:index|glossary)\*?\s*" + GROUP + r"|"
@@ -293,6 +303,18 @@ def bilingual_title(original, translated):
     # the ICML-style title boxes covered by the existing path below.
     if re.search(r"\\begin\{frontmatter\}", original[:right]):
         return (translated[:start] + translated_title + r"\\ "
+                + original[left:right].strip() + translated[end:])
+    # Titles that embed a second font-size group are consumed by classes that
+    # scan the entire ``\title`` argument as one box. A paragraph token there
+    # causes a runaway argument, so use a TeX line break at the bilingual
+    # boundary instead.
+    if re.search(r"\\(?:fontsize|selectfont)\b", original[left:right]):
+        # ``title_content`` deliberately returns the interior of the outer
+        # title group.  When that interior contains a nested group, its closing
+        # brace is the character immediately before the outer closing brace;
+        # restore it before inserting the bilingual line break.
+        nested_close = "}" if original[right:right + 2] == "}}" else ""
+        return (translated[:start] + translated_title + nested_close + r"\\ "
                 + original[left:right].strip() + translated[end:])
     # ``\\`` is not safe at this boundary for custom classes that render the
     # title inside a box or a ``twocolumn[...]`` argument.  In those contexts
@@ -581,6 +603,10 @@ def faithful(masked, result):
 def restore(result, saved, masked=None, pairs=None):
     # Small models often lose one bracket where placeholders touch ([[[T3]][[[T4]]]).
     result = DAMAGED_TOKEN.sub(lambda match: f"[[[T{match[1] or match[2]}]]]", result)
+    # Zero-width formatting marks occasionally appear in model output when it
+    # copies PDF text. XeTeX treats them as real glyphs and reports missing
+    # characters, so remove them before compiling the translated source.
+    result = re.sub(r"[\u00ad\u200b-\u200d\u2060\ufeff]", "", result)
     order = [int(token[4:-3]) for token in TOKEN.findall(result)]
     # A few valid TeX blocks contain only identifiers, dimensions, numbers, or
     # opaque commands (for example ``\\paragraph{TX-G2.}`` and an enumerate
@@ -595,7 +621,22 @@ def restore(result, saved, masked=None, pairs=None):
         r"(?<![A-Za-z])[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:pt|em|ex|cm|mm|bp|sp|pc|mu)\b",
         " ", source_visible,
     )
-    needs_han = masked is None or bool(re.search(r"[a-z]", source_visible))
+    # A section or caption may consist only of a mixed-case model name such as
+    # ``MolmoAct`` or ``OpenVLA`` plus TeX labels. Such identifiers are meant
+    # to stay unchanged and cannot acquire Han text without damaging the name.
+    identifier_words = re.findall(
+        r"(?<![A-Za-z])[A-Z][A-Za-z0-9]*(?:[-_][A-Za-z0-9]+)*(?![A-Za-z])",
+        source_visible,
+    )
+    identifier_residual = re.sub(
+        r"(?<![A-Za-z])[A-Z][A-Za-z0-9]*(?:[-_][A-Za-z0-9]+)*(?![A-Za-z])",
+        " ", source_visible,
+    )
+    identifier_only = bool(identifier_words) and any(
+        re.search(r"[A-Z0-9_-]", word[1:]) for word in identifier_words
+    ) and not re.search(r"[a-z]", identifier_residual)
+    needs_han = (masked is None or
+                 (bool(re.search(r"[a-z]", source_visible)) and not identifier_only))
     if sorted(order) != list(range(len(saved))) or (needs_han and not re.search(r"\p{Han}", result)):
         raise ValueError("译文缺少中文或 LaTeX 占位符有变动")
     numeric = {index for index, fragment in enumerate(saved)

@@ -34,6 +34,19 @@ class CounterProtectionTests(unittest.TestCase):
         masked, saved = mask(source)
         self.assertEqual(restore(masked, saved, masked), source)
 
+    def test_mixed_case_model_identifiers_do_not_require_han_text(self):
+        source = r'\section{MolmoAct}\label{sec:model}'
+        masked, saved = mask(source)
+        self.assertEqual(restore(masked, saved, masked), source)
+
+    def test_restore_removes_zero_width_marks_from_model_output(self):
+        self.assertEqual(restore('中文\u200b文本', [], 'English text'), '中文文本')
+
+    def test_reference_alias_arguments_are_opaque(self):
+        masked, saved = mask(r'As shown in \fig{8_main_results} and \eqn{loss}.')
+        self.assertEqual(masked, 'As shown in [[[T0]]] and [[[T1]]].')
+        self.assertEqual(saved, [r'\fig{8_main_results}', r'\eqn{loss}'])
+
     def test_multiline_graphic_options_and_paths_are_opaque(self):
         source = r'''\includegraphics[
     width=0.32\textwidth

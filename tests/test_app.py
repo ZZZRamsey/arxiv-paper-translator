@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from paper_translate import runtime, settings, texcache
+from paper_translate.cli import publish_file
 from paper_translate.sandbox import find_executable
 
 
@@ -123,6 +124,15 @@ class PackagingTests(unittest.TestCase):
         self.assertEqual(runtime.cli_command(["x"])[1:], ["-u", "-m", "paper_translate", "x"])
         with patch.object(runtime, "FROZEN", True):
             self.assertEqual(runtime.cli_command(["x"])[1:], ["translate", "x"])
+
+    def test_publish_file_replaces_stale_destination_atomically(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source, destination = root / "source.pdf", root / "published.pdf"
+            source.write_bytes(b"new PDF")
+            destination.write_bytes(b"stale PDF")
+            publish_file(source, destination)
+            self.assertEqual(destination.read_bytes(), b"new PDF")
 
 
 if __name__ == "__main__":

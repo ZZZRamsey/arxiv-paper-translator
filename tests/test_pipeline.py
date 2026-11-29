@@ -195,6 +195,15 @@ class TranslationTests(unittest.TestCase):
         self.assertIn(r"}\par\vspace{0.4ex}{\Large", result)
         self.assertNotIn(r"}\\[0.4ex]", result)
 
+    def test_bilingual_title_with_fontsize_group_uses_linebreak(self):
+        original = (r"\title{MolmoAct\\{\fontsize{18pt}{12pt}\selectfont "
+                    r"Action Reasoning Models}}" + "\n\\begin{document}")
+        translated = (r"\title{MolmoAct\\{\fontsize{18pt}{12pt}\selectfont "
+                      r"能够进行空间推理的动作推理模型}}" + "\n\\begin{document}")
+        result = bilingual_title(original, translated)
+        self.assertIn(r"}\\ MolmoAct\\{\fontsize", result)
+        self.assertNotIn(r"}\par\vspace", result)
+
     def test_caption_translates_but_cell_is_opaque(self):
         tex = r"\begin{table}\caption{Results of \textbf{our model}}\begin{tabular}{c}Result\\\end{tabular}\end{table}"
         pieces = list(plan(tex))

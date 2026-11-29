@@ -185,12 +185,27 @@ def build_once(root, target, log, source=None, engine=None):
         raise ValueError(f"不支持的 TeX 编译引擎：{engine}")
     if engine == "xelatex":
         # xdvipdfmx resolves image and TFM paths from its output directory.
+        # Some arXiv sources include stale auxiliary files (for example
+        # ``main.brf`` from a prior page-backref build). Linking those files
+        # into the output directory makes XeTeX try to overwrite a symlink
+        # back into the immutable source tree. Copy auxiliary files instead,
+        # so the compiler can safely regenerate them.
+        auxiliary_suffixes = {
+            ".acn", ".acr", ".alg", ".aux", ".bcf", ".blg", ".brf", ".fdb_latexmk",
+            ".fls", ".glo", ".glg", ".gls", ".idx", ".ilg", ".ind", ".lof", ".log",
+            ".lot", ".nav", ".out", ".run.xml", ".snm", ".synctex", ".toc", ".vrb",
+            ".xdv",
+        }
         for item in source.iterdir():
             link = target / item.name
             if link.exists() or link.is_symlink():
                 continue
             try:
-                link.symlink_to(item, target_is_directory=item.is_dir())
+                if item.is_file() and (item.suffix.lower() in auxiliary_suffixes
+                                       or item.name == f"{root.stem}.pdf"):
+                    shutil.copy2(item, link)
+                else:
+                    link.symlink_to(item, target_is_directory=item.is_dir())
             except OSError:
                 pass
         font_dir = source / "NVIDIA-Sans-Font-TTF"
@@ -516,6 +531,15 @@ def configure_chinese(tex, font, preserve_layout=False):
             "Kaiti SC": r"[Path=/System/Library/Fonts/Supplemental/,Extension=.ttc,FontIndex=0]{Kaiti}",
         }
         font_option = font_specs.get(font, "{" + font + "}")
+    # XeTeX otherwise keeps Latin Modern Mono for ``Verbatim``/``\texttt``.
+    # That font is 8-bit and silently drops Unicode operators (for example
+    # ``∧`` and ``∨``) which occur in prompt and rule tables.  When the CJK
+    # fallback is a local Unicode font, use it for the monospaced family too;
+    # it preserves those code-block glyphs and avoids a false missing-character
+    # failure after an otherwise successful translation.
+    mono_preamble = ""
+    if font_path.is_file():
+        mono_preamble = f"\\setmonofont{font_option}\n"
     cjk_shim = ("\\ifdefined\\CJK\\else\n"
                 "\\newenvironment{CJK}[2]{}{}\n"
                 "\\newenvironment{CJK*}[2]{}{}\n"
@@ -527,6 +551,7 @@ def configure_chinese(tex, font, preserve_layout=False):
     soul_shim = ("\\providecommand{\\ul}[1]{\\underline{#1}}\n"
                  "\\renewcommand{\\ul}[1]{\\underline{#1}}\n")
     preamble = (package + cjk_shim + f"\\setCJKmainfont{font_option}\n"
+                + mono_preamble
                 + soul_shim
                 + "\\ifdefined\\microtypesetup\n"
                 "\\microtypesetup{protrusion=false,expansion=false,tracking=false}\n"
@@ -706,7 +731,25 @@ def output_paths(output, version, short_name):
 
 
 def publish_file(source, destination):
-    """Publish without overwriting, including when the work dir is another volume."""
+    """Publish atomically, including when the work dir is another volume.
+
+    A prior run may have left a valid PDF at the destination after failing
+    during Zotero upload. Reusing that path must be idempotent and must never
+    expose a partially copied file.
+    """
+    if destination.exists() or destination.is_symlink():
+        try:
+            if digest(Path(source).read_bytes()) == digest(destination.read_bytes()):
+                return
+        except OSError:
+            pass
+        temporary = destination.with_name(f".{destination.name}.partial")
+        try:
+            shutil.copyfile(source, temporary)
+            os.replace(temporary, destination)
+        finally:
+            temporary.unlink(missing_ok=True)
+        return
     try:
         os.link(source, destination)
         return
@@ -897,6 +940,10 @@ def run(args, key):
                              lambda match: HOOK + match[0], content, count=1)
         (translated / path.relative_to(original)).write_text(xetex_compatible(content), encoding="utf-8")
     edited = {path.relative_to(original).as_posix() for path in translations}
+    # ``patch_numeric_natbib`` intentionally changed bundled style files in
+    # the isolated build tree before it was copied to the translation tree.
+    # Include those known compatibility edits in the checksum allowlist.
+    edited.update(patched_natbib)
     # Classes and packages are copied unchanged by input_tree, so apply the
     # XeTeX compatibility pass even when engine detection did not see an
     # explicit \RequirePDFTeX marker in the root document.

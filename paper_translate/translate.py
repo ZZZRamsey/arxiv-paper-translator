@@ -152,9 +152,15 @@ SUBFLOAT = r"\\(?:subfloat|subfigure)\*?(?:\s*" + BRACKET + r"){0,2}\s*" + GROUP
 # ``\\begin``.  They are TeX settings rather than prose; leaving them active
 # makes the validator demand Chinese for strings such as ``colback=gray!15``.
 TCOLORBOX_OPTIONS = r"\\begin\{tcolorbox\}\s*" + BRACKET
+# Page-style arguments are TeX identifiers, not prose.  Leaving values such as
+# ``empty`` visible lets the translator turn them into Chinese (for example
+# ``\\thispagestyle{空}``), which XeTeX interprets as an undefined page style.
+# Keep the complete command opaque while still translating surrounding prose.
+PAGE_STYLE = r"\\(?:thispagestyle|pagestyle|pagenumbering)\s*" + GROUP
 OPAQUE = re.compile(
     DEFINITIONS + r"(?:" + DEFINITION + r"|" + SUBFLOAT + r")|"
     + TCOLORBOX_OPTIONS + r"|"
+    + PAGE_STYLE + r"|"
     + r"(?P<comment>(?<!\\)%[^\n]*)|"
     r"(?P<env>\\begin\{(?P<name>" + ENV + r")\}[\s\S]*?\\end\{\g<name>\})|"
     r"\\(?:author|affiliation|institute|address|email|authorrunning|date|"
@@ -184,6 +190,7 @@ MASK = re.compile(
     + INLINE_CODE + r"|" + MINTINLINE + r"|"
     + LAYOUT_ARGS + r"|"
     + TCOLORBOX_OPTIONS + r"|"
+    + PAGE_STYLE + r"|"
     + NEWTHEOREM + r"|" + LANGUAGE_COMMAND + r"|" + FONT_DEFINITION + r"|"
     r"\\DeclareCaptionType\s*" + GROUP + r"|"
     r"\\(?:theoremstyle|selectlanguage)\*?\s*" + GROUP + r"|"

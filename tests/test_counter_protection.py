@@ -22,6 +22,16 @@ class CounterProtectionTests(unittest.TestCase):
         self.assertEqual(masked, '[[[T0]]][[[T1]]]Caption[[[T2]]]')
         self.assertEqual(saved, [r'\makebox[\linewidth][c]', '{', '}'])
 
+    def test_page_style_identifiers_are_opaque(self):
+        source = r'\thispagestyle{empty}\pagestyle{headings}\pagenumbering{roman}'
+        masked, saved = mask(source)
+        self.assertEqual(masked, '[[[T0]]][[[T1]]][[[T2]]]')
+        self.assertEqual(saved, [
+            r'\thispagestyle{empty}',
+            r'\pagestyle{headings}',
+            r'\pagenumbering{roman}',
+        ])
+
     def test_subcaptionbox_post_caption_options_are_opaque(self):
         source = r'\subcaptionbox{Attention \label{fig:x}}[0.58\linewidth]{Content}'
         masked, saved = mask(source)

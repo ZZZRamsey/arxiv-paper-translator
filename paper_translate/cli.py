@@ -111,7 +111,7 @@ def input_tree(root, source):
             documents[path] = (text, path == root, table)
         preamble_end = clean.find(r"\begin{document}") if path == root else -1
         for match in IMPORT.finditer(clean):
-            directory, name = match.groups()
+            directory, name = (part.strip() for part in match.groups())
             choices = (name, name + ".tex", name + ".ltx", name + ".latex")
             for parent in (path.parent, root.parent):
                 base = (parent / directory).resolve()
@@ -124,7 +124,9 @@ def input_tree(root, source):
                 raise ValueError(f"无法解析 TeX 导入 {directory!r}/{name!r}（{path.relative_to(source)}）")
         for match in INPUT.finditer(clean):
             braced, bare = match.groups()
-            name = braced or bare
+            # Authors sometimes write ``\input{ section/foo}``; TeX ignores
+            # the padding, so the source walker must do the same.
+            name = (braced or bare).strip()
             choices = (name, name + ".tex", name + ".ltx", name + ".latex")
             for parent in (root.parent, path.parent):
                 found = [(parent / choice).resolve() for choice in choices]
@@ -556,7 +558,11 @@ def repair_model_tex(text, original=""):
     original structural block and translate the prose around it.
     """
     # Counter names are identifiers, including in cached translations.
-    counters = r"\\(?:alph|Alph|arabic|roman|Roman|fnsymbol|value)\s*\{[^{}]*\}"
+    counters = (
+        r"\\(?:alph|Alph|arabic|roman|Roman|fnsymbol|value)\s*\{[^{}]*\}|"
+        r"\\(?:refstepcounter|stepcounter)\s*\{[^{}]*\}|"
+        r"\\(?:setcounter|addtocounter)\s*\{[^{}]*\}\s*\{[^{}]*\}"
+    )
     before, after = list(re.finditer(counters, original)), list(re.finditer(counters, text))
     if len(before) == len(after):
         for source, target in reversed(list(zip(before, after))):

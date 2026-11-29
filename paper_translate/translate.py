@@ -118,7 +118,12 @@ COUNTER_DEFINITION = (
     r"\\(?:newlength|newsavebox)\s*(?:\\[A-Za-z@]+|" + GROUP + r")|"
     r"\\newboolean\s*" + GROUP + r"|"
     r"\\(?:counterwithin|numberwithin)\*?\s*" + GROUP + r"\s*" + GROUP + r"|"
-    r"\\usecounter\s*" + GROUP
+    r"\\usecounter\s*" + GROUP + r"|"
+    # Counter names are identifiers, not translatable prose. In particular,
+    # ``\\refstepcounter{table}`` occurs inside hand-written figure/table
+    # blocks and translating ``table`` into Chinese makes LaTeX fail with
+    # ``No counter '表' defined``.
+    r"\\(?:refstepcounter|stepcounter)\s*" + GROUP
 )
 DEFINITION = (COMMAND_DEFINITION + r"|" + ENVIRONMENT_DEFINITION + r"|"
               + DOCUMENT_COMMAND_DEFINITION + r"|" + DOCUMENT_ENVIRONMENT_DEFINITION + r"|"
@@ -266,6 +271,13 @@ def bilingual_title(original, translated):
     # first line.  At the end of a title group that ``\\`` is a vertical-mode
     # error once the bilingual title is followed by ``\par``.
     translated_title = re.sub(r"(?:\\\\(?:\s*\[[^\]]*\])?\s*)+$", "", translated_title).rstrip()
+    # elsarticle stores the title in ``frontmatter`` and its \title macro does
+    # not accept paragraph breaks inside the argument. Use a plain line break
+    # for that template; the richer paragraph layout remains appropriate for
+    # the ICML-style title boxes covered by the existing path below.
+    if re.search(r"\\begin\{frontmatter\}", original[:right]):
+        return (translated[:start] + translated_title + r"\\ "
+                + original[left:right].strip() + translated[end:])
     # ``\\`` is not safe at this boundary for custom classes that render the
     # title inside a box or a ``twocolumn[...]`` argument.  In those contexts
     # the group containing the translated title can end while TeX is in

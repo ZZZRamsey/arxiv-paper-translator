@@ -36,6 +36,16 @@ class CounterProtectionTests(unittest.TestCase):
         self.assertEqual(repair_model_tex(translated, original),
                          r'\Alph{section}.\arabic{subsection}\section{附录}')
 
+        original = r'\refstepcounter{table}\setcounter{table}{2}'
+        translated = r'\refstepcounter{表}\setcounter{表}{2}'
+        self.assertEqual(repair_model_tex(translated, original), original)
+
+    def test_refstepcounter_keeps_counter_identifier_opaque(self):
+        source = r'\refstepcounter{table}\textbf{Table \thetable.}'
+        masked, saved = mask(source)
+        self.assertEqual(masked, '[[[T0]]][[[T1]]][[[T2]]]Table [[[T3]]].[[[T4]]]')
+        self.assertEqual(saved, [r'\refstepcounter{table}', r'\textbf', '{', r'\thetable', '}'])
+
     def test_structure_rejects_corrupted_or_missing_macros(self):
         original = r'\renewcommand\thesection{\Alph{section}}'
         for corrupt in (r'\renewcommand\thesection{\Alph{章节}}', ''):

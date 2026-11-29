@@ -521,8 +521,14 @@ def configure_chinese(tex, font, preserve_layout=False):
                 "\\newenvironment{CJK*}[2]{}{}\n"
                 "\\providecommand{\\CJKtilde}{}\n"
                 "\\fi\n")
+    # ``soul``'s ``\\ul`` scanner is byte oriented and raises
+    # ``Reconstruction failed`` on Chinese text. Keep the emphasis visible
+    # with a Unicode-safe underline when compiling the translated document.
+    soul_shim = ("\\providecommand{\\ul}[1]{\\underline{#1}}\n"
+                 "\\renewcommand{\\ul}[1]{\\underline{#1}}\n")
     preamble = (package + cjk_shim + f"\\setCJKmainfont{font_option}\n"
-                "\\ifdefined\\microtypesetup\n"
+                + soul_shim
+                + "\\ifdefined\\microtypesetup\n"
                 "\\microtypesetup{protrusion=false,expansion=false,tracking=false}\n"
                 "\\fi\n")
     return re.sub(r"(?m)^[ \t]*\\begin\{document\}", lambda m: preamble + m[0], tex, count=1)

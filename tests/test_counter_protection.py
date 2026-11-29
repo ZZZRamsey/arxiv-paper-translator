@@ -137,6 +137,7 @@ class CounterProtectionTests(unittest.TestCase):
         self.assertIn('Extension=.ttc,FontIndex=0', result)
         self.assertIn('\\microtypesetup{protrusion=false,expansion=false,tracking=false}', result)
         self.assertIn('\\ifdefined\\microtypesetup', result)
+        self.assertIn('\\renewcommand{\\ul}[1]{\\underline{#1}}', result)
 
     def test_bilingual_title_drops_a_dangling_translated_linebreak(self):
         original = '\\title{Original \\\\for Embodied Intelligence}\n\\begin{document}'

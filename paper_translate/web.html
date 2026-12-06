@@ -64,6 +64,7 @@ button, input, select { font: inherit; color: inherit; }
 .field { display: flex; gap: 8px; min-width: 0; }
 input[type=text], input[type=password], input[type=number], select {
   width: 100%; min-width: 0; padding: 7px 10px; border: 1px solid var(--line-strong); border-radius: 7px; background: var(--surface); }
+textarea { width: 100%; min-height: 112px; resize: vertical; padding: 8px 10px; border: 1px solid var(--line-strong); border-radius: 7px; background: var(--surface); font: 13px var(--mono); }
 input.path, input.code, select.code { font: 13px var(--mono); }
 input:focus-visible, select:focus-visible { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
 .btn { border: 1px solid var(--line-strong); background: var(--surface); border-radius: 7px; padding: 6px 12px; cursor: pointer; white-space: nowrap; }
@@ -292,6 +293,15 @@ details[open] > summary::before { transform: rotate(90deg); }
         <div class="field"><input id="output" class="path" type="text" spellcheck="false"><button class="btn" type="button" data-pick="output">选择…</button><button class="btn" type="button" id="open-output" title="在 Finder 中打开">打开</button></div>
         <p class="note">译文保存为 <code>&lt;编号&gt;_zh_CN_&lt;简称&gt;.pdf</code>，已有同名文件不会被覆盖。</p>
       </div>
+      <div class="row">
+        <label for="glossary">专业术语</label>
+        <div>
+          <textarea id="glossary" aria-describedby="glossary-note" placeholder="每行一个必须保留的词，例如：&#10;Transformer&#10;Self-Attention&#10;PyTorch&#10;LoRA"></textarea>
+          <div class="field" style="margin-top:8px"><button class="btn" type="button" id="glossary-import">导入文件</button><button class="btn" type="button" id="glossary-export">导出文件</button><button class="btn" type="button" id="glossary-clear">清空</button><span class="note" id="glossary-count" style="align-self:center">0 个词</span></div>
+        </div>
+        <p class="note" id="glossary-note">这些词会在翻译前保护并在译文中原样恢复。内容会缓存到本机，下次启动自动加载；也可用命令行 --glossary terms.txt 传入文件。</p>
+        <input id="glossary-file" type="file" accept=".txt,.csv,.md" hidden>
+      </div>
       <label class="toggle"><span><b>保存 LaTeX 源码</b><small>额外输出可独立重建的源码 ZIP</small></span><input type="checkbox" id="save_source"></label>
       <label class="toggle"><span><b>沿用原文排版</b><small>保留模板自身的标题、行号和引用样式；关闭时首页为中英双语标题并生成双向引用导航</small></span><input type="checkbox" id="original_layout"></label>
       <label class="toggle"><span><b>使用本机 TeX Live 编译</b><small id="texlive-note">PDFLaTeX 编译英文基线，XeLaTeX 编译中文；关闭时使用 Tectonic</small></span><input type="checkbox" id="texlive"></label>
@@ -342,7 +352,7 @@ details[open] > summary::before { transform: rotate(90deg); }
 const TOKEN = "__TOKEN__";
 const $ = id => document.getElementById(id);
 const ID = /^(?:\d{4}\.\d{4,5}|[a-zA-Z][a-zA-Z0-9.-]*\/\d{7})(?:v[1-9]\d*)?$/;
-const TEXT = ["model", "queue", "output", "max_requests", "font", "root", "tex_overlay"];
+const TEXT = ["model", "queue", "output", "glossary", "max_requests", "font", "root", "tex_overlay"];
 const FLAGS = ["save_source", "original_layout", "texlive", "fetch_packages", "review", "zotero", "zotero_replace", "strict"];
 const STAGES = [/^正在解析 arXiv/, /^正在下载同版本/, /^英文基线编译/, /^翻译 \d+ 个文本块/, /^中文编译/, /^(?:中文 PDF 已编译|从独立目录重建)/, /^PDF 已保存/];
 let manual = false, active = 0, detecting = null, lastDetect = 0;
@@ -382,13 +392,16 @@ function collect() {
   const kind = engine(), number = id => $(id).value.trim() === "" ? null : Number($(id).value);
   const form = { paper: $("paper").value.trim(), engine: kind, output: $("output").value.trim(),
                  model: $("model").value.trim(), jobs: Number($("jobs").value), max_requests: number("max_requests"),
-                 font: $("font").value.trim(), root: $("root").value.trim(), tex_overlay: $("tex_overlay").value.trim() };
+                 font: $("font").value.trim(), root: $("root").value.trim(), tex_overlay: $("tex_overlay").value.trim(),
+                 glossary: $("glossary").value };
   for (const flag of FLAGS) form[flag] = $(flag).checked;
   form.zotero_replace = form.zotero && form.zotero_replace;
   if (kind === "chatgpt") form.queue = $("queue").value.trim();
   if (kind === "openrouter" || kind === "openai") form.api_key = $("api-key").value;
   return form;
 }
+function glossaryTerms() { return $("glossary").value.split(/[;,\n\r]+/).map(x => x.trim()).filter(Boolean); }
+function refreshGlossaryCount() { const terms = [...new Set(glossaryTerms())]; $("glossary-count").textContent = terms.length + " 个词"; }
 function commandLine(form) {
   const parts = ["arxiv-translate", form.paper || "<arXiv 编号>", "--output", form.output || "<目录>"];
   if (form.engine === "local") { parts.push("--local"); if (!form.review) parts.push("--no-review"); }
@@ -402,6 +415,7 @@ function commandLine(form) {
   if (form.font && form.font !== "Songti SC") parts.push("--font", form.font);
   if (form.root) parts.push("--root", form.root);
   if (form.tex_overlay) parts.push("--tex-overlay", form.tex_overlay);
+  if (form.glossary.trim()) [...new Set(form.glossary.split(/[;,\n\r]+/).map(x => x.trim()).filter(Boolean))].forEach(term => parts.push("--term", term));
   return parts.map(quote).join(" ");
 }
 function save() {
@@ -414,6 +428,7 @@ function save() {
   clearTimeout(save.timer); save.timer = setTimeout(() => api("/api/ui-state", state).catch(() => {}), 400);
 }
 function refresh() {
+  refreshGlossaryCount();
   const kind = engine(), paper = parsePaper($("paper").value), hint = $("hint");
   $("row-model").hidden = kind === "chatgpt";
   $("row-key").hidden = kind !== "openrouter" && kind !== "openai";
@@ -670,10 +685,12 @@ function paint(job) {
   const labels = { running: ["进行中", "live"], done: ["已完成", "good"], failed: ["失败", "bad"], cancelled: ["已取消", "warn"] };
   $("run-status").textContent = labels[job.status][0];
   $("run-status").className = "pill " + labels[job.status][1];
+  const stripStamp = line => line.replace(/^\[\d{2}:\d{2}:\d{2}\]\s+/, "");
   const log = $("log"), pinned = log.scrollTop + log.clientHeight >= log.scrollHeight - 24;
   for (const line of job.lines) {
-    STAGES.forEach((pattern, index) => { if (pattern.test(line) && index > stage) stage = index; });
-    const count = line.match(/^翻译 (\d+)\/(\d+) 块 · 请求 (\d+) · 缓存 (\d+)/);
+    const plain = stripStamp(line);
+    STAGES.forEach((pattern, index) => { if (pattern.test(plain) && index > stage) stage = index; });
+    const count = plain.match(/^翻译 (\d+)\/(\d+) 块 · 请求 (\d+) · 缓存 (\d+)/);
     if (count) {
       $("progress").hidden = false;
       $("bar").style.width = (100 * count[1] / count[2]).toFixed(1) + "%";
@@ -703,7 +720,7 @@ function paint(job) {
       button("打开 PDF", job.pdf, false, true); button("在 Finder 中显示", job.pdf, true);
       if (job.zip) button("显示源码 ZIP", job.zip, true);
       if (job.report) button("验收报告", job.report, false);
-      const reminder = log.textContent.split("\n").find(line => line.startsWith("Zotero 提醒："));
+      const reminder = log.textContent.split("\n").map(stripStamp).find(line => line.startsWith("Zotero 提醒："));
       if (reminder) {
         text(reminder);
         const b = document.createElement("button"); b.type = "button"; b.className = "btn"; b.textContent = "覆盖 Zotero 旧译本";
@@ -716,7 +733,8 @@ function paint(job) {
       result.className = "banner info"; text("任务已取消。已通过校验的译文留在缓存中，用相同保存位置重试可以直接复用。");
     } else {
       result.className = "banner bad";
-      const error = [...log.textContent.trim().split("\n")].reverse().find(line => line.startsWith("错误：")) || log.textContent.trim().split("\n").pop() || "任务异常退出";
+      const lines = log.textContent.trim().split("\n").map(stripStamp);
+      const error = [...lines].reverse().find(line => line.startsWith("错误：")) || lines.pop() || "任务异常退出";
       text(error.replace(/^错误：/, ""));
       const file = error.match(/(?:日志|报告)：(\/.+)$/);
       if (file) button("在 Finder 中显示日志", file[1].trim(), true);
@@ -776,6 +794,10 @@ document.querySelectorAll("[data-pick]").forEach(button => button.onclick = asyn
   catch (error) { toast(error.message); }
 });
 document.querySelectorAll("input[name=engine]").forEach(radio => radio.addEventListener("change", switchEngine));
+$("glossary-import").onclick = () => $("glossary-file").click();
+$("glossary-file").onchange = async event => { const file = event.target.files[0]; if (!file) return; $("glossary").value = await file.text(); refresh(); save(); event.target.value = ""; toast("已导入 " + file.name); };
+$("glossary-export").onclick = () => { const blob = new Blob([$("glossary").value.trim() + "\n"], {type: "text/plain;charset=utf-8"}); const link = document.createElement("a"); link.href = URL.createObjectURL(blob); link.download = "arxiv-translator-glossary.txt"; link.click(); URL.revokeObjectURL(link.href); };
+$("glossary-clear").onclick = () => { $("glossary").value = ""; refresh(); save(); };
 $("picker-button").addEventListener("click", () => openPicker($("picker-list").hidden));
 $("picker-button").addEventListener("keydown", event => {
   const list = $("picker-list"), count = list.children.length, key = event.key;
@@ -810,7 +832,8 @@ $("setup-done").onclick = () => { setupSeen = true; save(); showSetup(false); };
   setupSeen = !!saved.setup_seen;
   models = Object.assign({}, config.models, saved.models);
   $("output").value = config.output; $("queue").value = config.queue;
-  for (const id of TEXT) if (id !== "model" && saved[id] !== undefined && saved[id] !== "") $(id).value = saved[id];
+  $("glossary").value = (config.glossary || []).join("\n");
+  for (const id of TEXT) if (id !== "model" && saved[id] !== undefined && (id === "glossary" || saved[id] !== "")) $(id).value = saved[id];
   if (saved.max_requests === "500") $("max_requests").value = "";
   if (saved.jobs) $("jobs").value = saved.jobs;
   for (const flag of FLAGS) if (typeof saved[flag] === "boolean") $(flag).checked = saved[flag];
@@ -818,6 +841,7 @@ $("setup-done").onclick = () => { setupSeen = true; save(); showSetup(false); };
   const savedEngine = ["openrouter", "openai", "local", "chatgpt"].includes(saved.engine) ? saved.engine : config.engine;
   $("engine-" + (savedEngine || "openrouter")).checked = true;
   $("model").value = models[engine()] || "";
+  refreshGlossaryCount();
   $("font-list").replaceChildren(...config.fonts.map(name => new Option(name)));
   const tools = [];
   if (!config.tools.tectonic && !config.tools.texlive) tools.push("未找到 Tectonic 或 TeX Live");

@@ -6,12 +6,14 @@ from pathlib import Path
 
 import requests
 
+from .logging import log
+
 FONT_URL = "https://github.com/notofonts/noto-cjk/releases/download/Sans2.004/18_NotoSansSC.zip"
 FONT_DIR = Path.home() / "Library" / "Fonts" / "arxiv-translator"
 FONT_FILE = FONT_DIR / "NotoSansCJKsc-Regular.otf"
 
 
-def ensure_cjk_font(name, report=print):
+def ensure_cjk_font(name, report=log):
     """Return a usable font file/name, downloading a permissive fallback when needed."""
     path = Path(name).expanduser()
     if path.is_file():

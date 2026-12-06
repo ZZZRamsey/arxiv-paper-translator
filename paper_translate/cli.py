@@ -27,6 +27,8 @@ from .translate import (DEFAULT_MODEL, LOCAL_HOST, LOCAL_MODEL, OPENAI_ENDPOINT,
 from .verify import check_titles, direct_links, inspect_pdf, render_hashes, verify_bibliography
 from .zotero import ZoteroDuplicate, attach_pdf as attach_to_zotero
 from .settings import local_settings
+from .glossary import merge as merge_terms, read_files
+from .logging import log
 from .runtime import default_output
 from . import texcache
 from .fonts import ensure_cjk_font
@@ -47,12 +49,109 @@ STYLE_EXTENSIONS = {".sty", ".cls", ".def", ".cfg", ".clo", ".fd", ".bbx", ".cbx
 # font instead of letting XeTeX silently drop the characters.
 DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]+")
 DEVANAGARI_PREAMBLE = r"\newfontfamily\arxivtranslatorDevanagari[Script=Devanagari]{ITF Devanagari}"
+GEORGIAN_RE = re.compile(r"[\u10A0-\u10FF\u2D00-\u2D2F]+")
+GEORGIAN_PREAMBLE = (
+    r"\newfontfamily\arxivtranslatorGeorgian[Script=Georgian,"
+    r"Path=/System/Library/Fonts/]{SFGeorgian.ttf}"
+)
+CJK_MATH_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3000-\u303f\uff01-\uff60]+")
+MATH_ENV_RE = re.compile(
+    r"\\begin\{(equation\*?|align\*?|alignat\*?|gather\*?|multline\*?|"
+    r"displaymath|math|array|cases|split|aligned|alignedat|flalign\*?|matrix|"
+    r"pmatrix|bmatrix|Bmatrix|vmatrix|Vmatrix)\}(.*?)"
+    r"\\end\{\1\}", re.DOTALL,
+)
 
 
 def wrap_devanagari(text):
     return DEVANAGARI_RE.sub(
         lambda match: r"{\arxivtranslatorDevanagari " + match.group(0) + "}", text
     )
+
+
+def wrap_georgian(text):
+    return GEORGIAN_RE.sub(
+        lambda match: r"{\arxivtranslatorGeorgian " + match.group(0) + "}", text
+    )
+
+
+def _wrap_cjk_math_body(text):
+    return CJK_MATH_RE.sub(lambda match: r"\text{" + match.group(0) + "}", text)
+
+
+def _wrap_cjk_delimited(text, opening, closing):
+    """Wrap CJK runs in balanced ``opening ... closing`` math spans."""
+    result, position = [], 0
+    while position < len(text):
+        start = text.find(opening, position)
+        while start >= 0 and start > 0 and text[start - 1] == "\\":
+            start = text.find(opening, start + len(opening))
+        if start < 0:
+            result.append(text[position:])
+            break
+        end = text.find(closing, start + len(opening))
+        while end >= 0 and end > 0 and text[end - 1] == "\\":
+            end = text.find(closing, end + len(closing))
+        if end < 0:
+            result.append(text[position:])
+            break
+        result.append(text[position:start + len(opening)])
+        result.append(_wrap_cjk_math_body(text[start + len(opening):end]))
+        result.append(text[end:end + len(closing)])
+        position = end + len(closing)
+    return "".join(result)
+
+
+def _wrap_cjk_dollars(text):
+    """Wrap balanced inline/display dollar math without swallowing bad source."""
+    result, position, active, start = [], 0, None, None
+    index = 0
+    while index < len(text):
+        if text[index] == "\\":
+            index += 2
+            continue
+        delimiter = "$$" if text.startswith("$$", index) else ("$" if text[index] == "$" else None)
+        if not delimiter:
+            index += 1
+            continue
+        if active is None:
+            result.append(text[position:index + len(delimiter)])
+            active, start, position = delimiter, index + len(delimiter), index + len(delimiter)
+            index = position
+            continue
+        if delimiter == active:
+            result.append(_wrap_cjk_math_body(text[start:index]))
+            result.append(delimiter)
+            position = index + len(delimiter)
+            active, start = None, None
+            index = position
+            continue
+        index += len(delimiter)
+    if active is None:
+        result.append(text[position:])
+    else:
+        # Leave an unmatched delimiter span exactly as it was.
+        result.append(text[position:])
+    return "".join(result)
+
+
+def wrap_cjk_math(text):
+    """Make Chinese inserted in math mode use a Unicode text font.
+
+    XeTeX treats a bare Han run between ``$...$`` or in an equation as a math
+    symbol and falls back to Latin Modern, which emits a missing-character
+    error.  Put those runs in ``\text{...}``; normal prose and source-owned
+    English math remain untouched.
+    """
+    text = MATH_ENV_RE.sub(
+        lambda match: match.group(0).replace(match.group(2), _wrap_cjk_math_body(match.group(2)), 1),
+        text,
+    )
+    # Handle explicit delimiters conservatively; malformed model output with
+    # an unmatched dollar must not turn the remainder of a section into math.
+    text = _wrap_cjk_delimited(text, r"\[", r"\]")
+    text = _wrap_cjk_delimited(text, r"\(", r"\)")
+    return text
 
 
 def root_candidates(source):
@@ -104,6 +203,30 @@ def locate_root(source, override=None):
 
 def input_tree(root, source):
     root, source = root.resolve(), source.resolve()
+
+    def canonical_existing(path):
+        """Return the path with the spelling used on disk.
+
+        macOS commonly uses a case-insensitive filesystem.  A source can
+        therefore contain ``\input{tables/Cot}`` while the actual file is
+        ``tables/CoT.tex``.  Keeping the requested spelling would create a
+        second path in the translated tree and later make the source
+        integrity check report a false mutation.
+        """
+        path = path.resolve()
+        current = Path(path.anchor)
+        for part in path.parts[1:]:
+            if not current.is_dir():
+                return path
+            exact = current / part
+            try:
+                match = next((child for child in current.iterdir()
+                              if child.name.casefold() == part.casefold()), None)
+            except OSError:
+                return path
+            current = match or exact
+        return current
+
     documents = {}
     visited = set()
     pending = [(root, False)]
@@ -128,7 +251,7 @@ def input_tree(root, source):
             choices = (name, name + ".tex", name + ".ltx", name + ".latex")
             for parent in (path.parent, root.parent):
                 base = (parent / directory).resolve()
-                found = [(base / choice).resolve() for choice in choices]
+                found = [canonical_existing(base / choice) for choice in choices]
                 found = [target for target in found if target.is_relative_to(source) and target.is_file()]
                 if found:
                     pending.append((found[0], protected or match.start() < preamble_end))
@@ -142,7 +265,7 @@ def input_tree(root, source):
             name = (braced or bare).strip()
             choices = (name, name + ".tex", name + ".ltx", name + ".latex")
             for parent in (root.parent, path.parent):
-                found = [(parent / choice).resolve() for choice in choices]
+                found = [canonical_existing(parent / choice) for choice in choices]
                 found = [target for target in found if target.is_relative_to(source) and target.is_file()]
                 if found:
                     pending.append((found[0], protected or match.start() < preamble_end))
@@ -174,6 +297,73 @@ def build(root, target, log, source=None, engine=None):
                 raise
             asked.update(names)
             texcache.fetch(names)
+
+
+XETEX_GRAPHIC_ERROR = re.compile(
+    r"Unable to load picture or PDF file ['\"]([^'\"]+\.pdf)['\"]",
+    re.IGNORECASE,
+)
+
+
+def repair_xetex_graphics(source, log):
+    """Convert PDF figures that xdvipdfmx cannot decode to PNG fallbacks.
+
+    Some arXiv packages contain otherwise valid PDF figures generated by
+    Quartz or a recent graphics tool.  pdfTeX accepts them, while the local
+    xdvipdfmx rejects the embedded image format with ``not a recognized image
+    format``.  The source paper is unchanged; only the isolated translated
+    tree gets a lossless-enough 150 dpi PNG replacement for the failed figure.
+    """
+    if not log.is_file():
+        return []
+    output = log.read_text(encoding="utf-8", errors="replace")
+    # TeX wraps long diagnostic paths at 79 columns, sometimes in the
+    # middle of a filename.  Join those visual line breaks before resolving
+    # the asset in the isolated source tree.
+    names = list(dict.fromkeys(re.sub(r"\s+", "", name)
+                               for name in XETEX_GRAPHIC_ERROR.findall(output)))
+    if not names:
+        return []
+    pdftoppm = find_executable("pdftoppm")
+    if not pdftoppm:
+        return []
+    changed = []
+    source = source.resolve()
+    for name in names:
+        relative = Path(name)
+        candidates = []
+        if not relative.is_absolute():
+            candidates.append(source / relative)
+        candidates.extend(path for path in source.rglob(relative.name)
+                          if path not in candidates)
+        pdf = next((path for path in candidates if path.is_file()), None)
+        if not pdf:
+            continue
+        png = pdf.with_suffix(".png")
+        try:
+            if not png.is_file():
+                subprocess.run(
+                    [pdftoppm, "-png", "-singlefile", "-r", "150", str(pdf),
+                     str(png.with_suffix(""))],
+                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                    timeout=180,
+                )
+        except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            continue
+        replacement = relative.with_suffix(".png").as_posix()
+        needle = relative.as_posix()
+        for path in sorted(source.rglob("*")):
+            if not path.is_file() or path.suffix.lower() not in ROOT_EXTENSIONS | STYLE_EXTENSIONS:
+                continue
+            try:
+                text = path.read_text(encoding="utf-8-sig")
+            except (OSError, UnicodeDecodeError):
+                continue
+            updated = text.replace(needle, replacement)
+            if updated != text:
+                path.write_text(updated, encoding="utf-8")
+                changed.append(path.relative_to(source).as_posix())
+    return sorted(set(changed))
 
 
 def build_once(root, target, log, source=None, engine=None):
@@ -237,11 +427,15 @@ def build_once(root, target, log, source=None, engine=None):
         result = None
 
         def execute(command, cwd, environment, phase):
+            phase_started = time.monotonic()
             try:
-                return subprocess.run(command, cwd=cwd, stdout=stream,
-                                      stderr=subprocess.STDOUT, timeout=360, env=environment)
+                result = subprocess.run(command, cwd=cwd, stdout=stream,
+                                        stderr=subprocess.STDOUT, timeout=360, env=environment)
+                stream.write(f"[{time.strftime('%H:%M:%S')}] {phase} 用时 "
+                             f"{time.monotonic() - phase_started:.1f} 秒\n")
+                return result
             except subprocess.TimeoutExpired as error:
-                stream.write(f"\n=== {phase} timeout after 360 seconds ===\n")
+                stream.write(f"\n[{time.strftime('%H:%M:%S')}] {phase} 超时（360 秒）\n")
                 raise ValueError(f"LaTeX 编译超时（{phase}，超过 360 秒），日志：{log}") from error
 
         for attempt in range(passes):
@@ -258,7 +452,7 @@ def build_once(root, target, log, source=None, engine=None):
                                     and path.suffix.lower() in {".ttf", ".otf", ".ttc"}})
                 if font_dirs:
                     environment["OSFONTDIR"] = os.pathsep.join(font_dirs)
-            stream.write(f"\n=== {engine} pass {attempt + 1} ===\n")
+            stream.write(f"\n[{time.strftime('%H:%M:%S')}] === {engine} pass {attempt + 1} ===\n")
             result = execute(command, working_directory, environment,
                              f"{engine} pass {attempt + 1}")
             if result.returncode:
@@ -269,7 +463,7 @@ def build_once(root, target, log, source=None, engine=None):
                 command, environment = command_for(source, target, [root.stem], engine="bibtex")
                 environment["BIBINPUTS"] = f"{root.parent}:{target}:"
                 environment["BSTINPUTS"] = f"{root.parent}:{target}:"
-                stream.write("\n=== bibtex ===\n")
+                stream.write(f"\n[{time.strftime('%H:%M:%S')}] === bibtex ===\n")
                 result = execute(command, target, environment, "bibtex")
                 if result.returncode == 0:
                     for attempt in range(2):
@@ -278,7 +472,7 @@ def build_once(root, target, log, source=None, engine=None):
                             environment["TEXMFHOME"] = str(target)
                             environment["TEXMFVAR"] = str(target / "texmf-var")
                             environment["TEXMFCONFIG"] = str(target / "texmf-config")
-                        stream.write(f"\n=== {engine} bibliography pass {attempt + 1} ===\n")
+                        stream.write(f"\n[{time.strftime('%H:%M:%S')}] === {engine} bibliography pass {attempt + 1} ===\n")
                         result = execute(command, working_directory, environment,
                                          f"{engine} bibliography pass {attempt + 1}")
                         if result.returncode:
@@ -358,7 +552,9 @@ def xetex_compatible(tex):
     # Legacy Times/Courier fonts often lack U+2011 even though the ordinary
     # hyphen is present.  Normalize this prose punctuation before the Unicode
     # build so it cannot trigger a false missing-character failure.
-    tex = tex.replace("\u2011", "-")
+    tex = tex.replace("\u2011", "-").replace("\ufffd", "")
+    # Legacy 8-bit T1 fonts (e.g. ecrm1000) lack raw Unicode Polish ł/Ł.
+    tex = tex.replace("\u0142", r"{\l}").replace("\u0141", r"{\L}")
     # XeTeX's native-font mapper can abort on the legacy Computer Modern
     # combination ``\bar{\ell}`` used by some papers.  ``\overline`` has the
     # same mathematical meaning and uses the stable accent path.
@@ -539,6 +735,29 @@ def configure_chinese(tex, font, preserve_layout=False):
         tex,
     )
     tex = xetex_compatible(tex)
+    # ``fontawesome`` is not part of a stock MacTeX installation.  It is
+    # commonly loaded only for an unused author icon; omit the package when
+    # kpsewhich cannot resolve it, and provide harmless empty fallbacks for
+    # any icon commands that remain in the translated source.
+    kpsewhich = shutil.which("kpsewhich")
+    fontawesome_font = shutil.which("fc-match")
+    fontawesome_missing = bool(fontawesome_font and subprocess.run(
+        [fontawesome_font, "--format=%{family}", "FontAwesome"],
+        capture_output=True, text=True, check=False,
+    ).stdout.strip() not in {"FontAwesome", "Font Awesome"})
+    package_missing = bool(kpsewhich and subprocess.run(
+        [kpsewhich, "fontawesome.sty"], stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL).returncode != 0)
+    if package_missing or fontawesome_missing:
+        icons = sorted(set(re.findall(r"\\fa[A-Za-z]+", tex)))
+        tex = re.sub(
+            r"(?m)^[ \t]*\\(?:usepackage|RequirePackage)(?:\[[^\]\n]*\])?\{fontawesome\}[ \t]*\n?",
+            "% ARXIV_TRANSLATOR skipped unavailable fontawesome package\n",
+            tex,
+        )
+        if icons:
+            shim = "\n".join(f"\\providecommand{{{icon}}}{{}}" for icon in icons) + "\n"
+            tex = re.sub(r"(?m)^[ \t]*\\begin\{document\}", lambda _m: shim + r"\begin{document}", tex, count=1)
     # The legacy Times package selects 8-bit fonts that drop Unicode characters
     # in references, code examples and prose under XeTeX.
     legacy_times = re.search(
@@ -585,7 +804,11 @@ def configure_chinese(tex, font, preserve_layout=False):
     # ``Reconstruction failed`` on Chinese text. Keep the emphasis visible
     # with a Unicode-safe underline when compiling the translated document.
     soul_shim = ("\\providecommand{\\ul}[1]{\\underline{#1}}\n"
-                 "\\renewcommand{\\ul}[1]{\\underline{#1}}\n")
+                 "\\renewcommand{\\ul}[1]{\\underline{#1}}\n"
+                 "\\providecommand{\\hl}[1]{#1}\n"
+                 "\\renewcommand{\\hl}[1]{#1}\n"
+                 "\\providecommand{\\sethlcolor}[1]{}\n"
+                 "\\renewcommand{\\sethlcolor}[1]{}\n")
     preamble = (package + cjk_shim + f"\\setCJKmainfont{font_option}\n"
                 + mono_preamble
                 + soul_shim
@@ -611,6 +834,12 @@ def enable_xetex_translation(tex):
         "\\ifdefined\\pdfpxdimen\\else\\newdimen\\pdfpxdimen\\fi\n"
         "\\ifdefined\\pdfpagewidth\\else\\newdimen\\pdfpagewidth\\fi\n"
         "\\ifdefined\\pdfpageheight\\else\\newdimen\\pdfpageheight\\fi\n"
+        # inputenc's declaration hook is not defined by XeTeX; Unicode is
+        # already native there, so safely ignore legacy mapping declarations.
+        "\\ifdefined\\DeclareUnicodeCharacter\\else\\def\\DeclareUnicodeCharacter#1#2{}\\fi\n"
+        # pdfTeX ToUnicode CMap hints (often placed in helper .tex files) are
+        # not defined by XeTeX, which writes Unicode mappings natively.
+        "\\ifdefined\\pdfglyphtounicode\\else\\def\\pdfglyphtounicode#1#2{}\\fi\n"
         + tex
     )
 
@@ -624,6 +853,16 @@ def repair_model_tex(text, original=""):
     navigation-only block, so if it is returned as one quoted string, keep the
     original structural block and translate the prose around it.
     """
+    # Options passed to package configuration commands are TeX identifiers,
+    # even when they are ordinary English words (for example ``disable``).
+    # Restore them from the source if a model translates the option value.
+    for command in ("backrefsetup",):
+        option = re.compile(r"\\" + command + r"\s*\{[^{}]*\}")
+        source_options = list(option.finditer(original))
+        translated_options = list(option.finditer(text))
+        if len(source_options) == len(translated_options):
+            for source, target in reversed(list(zip(source_options, translated_options))):
+                text = text[:target.start()] + source[0] + text[target.end():]
     # Counter names are identifiers, including in cached translations.
     counters = (
         r"\\(?:alph|Alph|arabic|roman|Roman|fnsymbol|value)\s*\{[^{}]*\}|"
@@ -654,7 +893,11 @@ def repair_model_tex(text, original=""):
     layout_args = re.compile(
         r"\\(?:resizebox|scalebox)\*?(?:\s*\[[^\]\n]*\])*\s*\{[^{}]*\}\s*\{[^{}]*\}|"
         r"\\rotatebox\*?(?:\s*\[[^\]\n]*\])*\s*\{[^{}]*\}|"
-        r"\\(?:makebox|framebox)\*?(?:\s*\[[^\]\n]*\])+|"
+        # ``\makebox[\textwidth][c]`` occasionally comes back as
+        # ``\makebox\textwidth[c]``.  Keep any bare width token immediately
+        # before the optional arguments so the exact source syntax can be
+        # restored below.
+        r"\\(?:makebox|framebox)\*?(?:\s*(?:\\[A-Za-z@]+|[^\s\[\]\n]+))*\s*(?:\[[^\]\n]*\])+|"
         r"\\adjustbox\*?(?:\s*\[[^\]\n]*\])*|"
         r"\\footnotetext\s*(?:\[[^\]\n]*\])+")
     source_args = list(layout_args.finditer(original))
@@ -715,7 +958,7 @@ def repair_model_tex(text, original=""):
             if source_end is None or target_end is not None:
                 continue
             boundary = re.search(
-                r"\n\s*\n(?=\{|\\(?:begin|section|end)\b)",
+                r"\n\s*\n(?=\{|\\(?:begin|section|end|input|include)\b)",
                 text[target_match.end():],
             )
             if not boundary:
@@ -725,14 +968,21 @@ def repair_model_tex(text, original=""):
             if prefix.endswith("}"):
                 insertion = len(prefix)
                 text = text[:insertion] + "]" + text[insertion:]
+    # Standalone `$` math delimiters split across an opaque environment
+    # (e.g. pmatrix) can be escaped as `\$` by escape_tex when a chunk has
+    # an odd number of `$`. Restore them when the original source has unescaped `$`.
+    if "\n\\$\n" in text and "\n$\n" in original and "\n\\$\n" not in original:
+        text = text.replace("\n\\$\n", "\n$\n")
+        if "\\$." in text and "$." in original and "\\$." not in original:
+            text = text.replace("\\$.", "$.")
     return text
 
 
 def patch_xetex_sources(root):
-    """Apply XeTeX compatibility to copied classes and packages."""
+    """Apply XeTeX compatibility to copied classes, packages, and bibliographies."""
     changed = []
     for path in sorted(root.rglob("*")):
-        if path.suffix.lower() not in STYLE_EXTENSIONS or not path.is_file():
+        if path.suffix.lower() not in STYLE_EXTENSIONS | {".bbl"} or not path.is_file():
             continue
         text = path.read_text(encoding="utf-8", errors="replace")
         patched = xetex_compatible(text)
@@ -872,7 +1122,7 @@ def run(args, key):
     if not renderer or not os.access(renderer, os.X_OK):
         raise ValueError("需要可运行的 Poppler pdftoppm，可用 --pdftoppm 指定")
     renderer = Path(renderer).resolve()
-    print("正在解析 arXiv 输入并锁定版本", flush=True)
+    log("正在解析 arXiv 输入并锁定版本")
     identifier = normalize(args.paper)
     version, lookup = lock_version(identifier)
     output = args.output.resolve()
@@ -881,10 +1131,10 @@ def run(args, key):
         ensure_server(args.local, args.jobs)
     translator = Translator(key, args.model, output / ".translation-cache", args.max_requests,
                             local=args.local, chatgpt=args.chatgpt,
-                            openai=args.openai_base_url)
+                            openai=args.openai_base_url, terms=getattr(args, "terms", []))
     if args.local and args.max_requests:
         translator.serve_model = text_only(args.local, args.model)
-    print("正在根据标题和摘要提取论文简称", flush=True)
+    log("正在根据标题和摘要提取论文简称")
     short_name = translator.short_name(lookup["title"], lookup["abstract"])
     translator.review = bool(args.local and not args.no_review)
     translator.prepare(lookup["title"], lookup["abstract"])
@@ -895,8 +1145,8 @@ def run(args, key):
     work_root = output / ".arxiv-work"
     work_root.mkdir(exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix=f"{version.replace('/', '_')}-", dir=work_root))
-    print(f"锁定 {version}，工作目录 {work}", flush=True)
-    print("正在下载同版本 PDF 和 LaTeX 源码", flush=True)
+    log(f"锁定 {version}，工作目录 {work}")
+    log("正在下载同版本 PDF 和 LaTeX 源码")
     pdf_bytes, pdf_meta = fetch("pdf", version)
     original_pages = validate_pdf(pdf_bytes)
     (work / "original.pdf").write_bytes(pdf_bytes)
@@ -924,7 +1174,7 @@ def run(args, key):
         build_source = work / "build-source"
         shutil.copytree(original, build_source)
         dependencies = add_local_dependencies(args.tex_overlay, (build_source / relative_root).parent)
-        print(f"已加载 {len(dependencies)} 个本地 TeX 依赖文件", flush=True)
+        log(f"已加载 {len(dependencies)} 个本地 TeX 依赖文件")
     else:
         # Keep the downloaded source immutable while applying narrowly scoped
         # compiler compatibility fixes to the isolated build/translation tree.
@@ -933,8 +1183,8 @@ def run(args, key):
         dependencies = {}
     patched_natbib = patch_numeric_natbib(build_source / relative_root)
     if patched_natbib:
-        print("已修复数字参考文献与 natbib 的模板兼容性：" + ", ".join(patched_natbib), flush=True)
-    print(f"英文基线编译：{relative_root}", flush=True)
+        log("已修复数字参考文献与 natbib 的模板兼容性：" + ", ".join(patched_natbib))
+    log(f"英文基线编译：{relative_root}")
     detected_engine = detect_engine(build_source, build_source / relative_root)
     requires_pdftex = detected_engine == "pdflatex"
     # Honor templates that explicitly load fontspec: pdfTeX cannot process those styles.
@@ -987,7 +1237,7 @@ def run(args, key):
             try:
                 baseline, baseline_pages = build(compatible / relative_root, work / "baseline",
                                                  work / "baseline.log", compatible, "tectonic")
-                print("英文基线已用 XeTeX 兼容副本编译", flush=True)
+                log("英文基线已用 XeTeX 兼容副本编译")
             except ValueError:
                 pass
         if baseline is None:
@@ -996,7 +1246,7 @@ def run(args, key):
                     f"Tectonic 无法编译这篇论文的英文基线，日志：{first_log}。"
                     "这类模板通常只支持 PDFLaTeX，请安装 TeX Live 后重试"
                     "（brew install --cask mactex-no-gui）") from None
-            print("Tectonic 无法编译英文基线，改用本机 TeX Live（PDFLaTeX + XeLaTeX）重试", flush=True)
+            log("Tectonic 无法编译英文基线，改用本机 TeX Live（PDFLaTeX + XeLaTeX）重试")
             args.texlive, baseline_engine = True, "pdflatex"
             shutil.rmtree(work / "baseline", ignore_errors=True)
             try:
@@ -1005,6 +1255,7 @@ def run(args, key):
             except ValueError as error:
                 raise ValueError(f"{error}（Tectonic 的日志：{first_log}）") from error
     download_and_baseline_seconds = round(time.monotonic() - started, 3)
+    log(f"下载与英文基线完成，累计耗时 {download_and_baseline_seconds:.1f} 秒")
 
     translated = work / "translated-source"
     shutil.copytree(build_source, translated)
@@ -1018,15 +1269,26 @@ def run(args, key):
     translation_start = time.monotonic()
     translations = translator.translate_all(documents, args.jobs)
     translation_seconds = round(time.monotonic() - translation_start, 3)
+    log(f"翻译阶段完成，耗时 {translation_seconds:.1f} 秒")
     original_title_bounds = title_content(documents[root][0])
     translated_title_bounds = title_content(translations[root])
     original_title = documents[root][0][slice(*original_title_bounds)].strip()
     translated_title = translations[root][slice(*translated_title_bounds)].strip()
+    if not re.search(r"[\u3400-\u9fff]", translated_title) and translator.title:
+        log("根 TeX 标题由宏构成或未译出中文，改用 arXiv 论文标题翻译")
+        fallback_title = translator.translate_title(translator.title)
+        start, end = translated_title_bounds
+        translations[root] = translations[root][:start] + fallback_title + translations[root][end:]
+        translated_title = fallback_title
     has_devanagari = any(DEVANAGARI_RE.search(content) for content in translations.values())
+    has_georgian = any(GEORGIAN_RE.search(content) for content in translations.values())
     for path, content in translations.items():
         content = repair_model_tex(content, documents[path][0])
         if has_devanagari:
             content = wrap_devanagari(content)
+        if has_georgian:
+            content = wrap_georgian(content)
+        content = wrap_cjk_math(content)
         if path == root:
             if not args.original_layout:
                 content = bilingual_title(documents[path][0], content)
@@ -1035,10 +1297,15 @@ def run(args, key):
             # ``\RequirePDFTeX``.  Install guarded XeTeX shims for every
             # Unicode translation so those files fail only when truly invalid.
             content = enable_xetex_translation(content)
+            special_preambles = []
             if has_devanagari:
+                special_preambles.append(DEVANAGARI_PREAMBLE)
+            if has_georgian:
+                special_preambles.append(GEORGIAN_PREAMBLE)
+            if special_preambles:
                 content = re.sub(
                     r"(?m)^[ \t]*\\begin\{document\}",
-                    lambda match: DEVANAGARI_PREAMBLE + "\n" + match[0],
+                    lambda match: "\n".join(special_preambles) + "\n" + match[0],
                     content,
                     count=1,
                 )
@@ -1066,11 +1333,23 @@ def run(args, key):
     for name, checksum in original_files.items():
         if name not in edited and digest((translated / name).read_bytes()) != checksum:
             raise ValueError(f"未经翻译的源码或资源发生变动：{name}")
-    print("中文编译", flush=True)
+    log("中文编译")
     translation_engine = "xelatex" if args.texlive else "tectonic"
     def compile_translation():
-        return build(translated / relative_root, work / "compiled", work / "chinese.log",
-                     translated, translation_engine)
+        try:
+            return build(translated / relative_root, work / "compiled", work / "chinese.log",
+                         translated, translation_engine)
+        except ValueError:
+            if translation_engine != "xelatex":
+                raise
+            repaired = repair_xetex_graphics(translated, work / "chinese.log")
+            if not repaired:
+                raise
+            compatibility_patches.extend(translated / path for path in repaired)
+            log("已将 XeLaTeX 无法读取的 PDF 图转换为 PNG：" + ", ".join(repaired))
+            shutil.rmtree(work / "compiled", ignore_errors=True)
+            return build(translated / relative_root, work / "compiled", work / "chinese.log",
+                         translated, translation_engine)
 
     def inspect_direct_links(path):
         try:
@@ -1080,10 +1359,11 @@ def run(args, key):
             # for one citation even though XeTeX produced a valid PDF. Keep
             # the document and record the navigation limitation for the final
             # audit instead of discarding the whole translation.
-            print(f"引用回跳校验未通过（{error}），保留普通 PDF", flush=True)
+            log(f"引用回跳校验未通过（{error}），保留普通 PDF")
             return {"links": {"ref-": 0, "cite-": 0},
                     "targets": {"ref-": [], "cite-": []}}
 
+    compile_start = time.monotonic()
     if args.original_layout:
         pdf, pages = compile_translation()
         navigation = inspect_direct_links(pdf)
@@ -1094,19 +1374,21 @@ def run(args, key):
         except ValueError as error:
             # The return links hook into natbib + hyperref internals; some bibliography
             # styles (ACL's, for one) do not fit. The translation itself is unaffected.
-            print(f"这篇论文的模板不支持引用回跳导航（{error}），改为普通编译", flush=True)
+            log(f"这篇论文的模板不支持引用回跳导航（{error}），改为普通编译")
             target = translated / relative_root
             target.write_text(target.read_text(encoding="utf-8").replace(HOOK, ""), encoding="utf-8")
             (target.parent / "apt-citation-returns.tex").unlink(missing_ok=True)
             shutil.rmtree(work / "compiled", ignore_errors=True)
             pdf, pages = compile_translation()
             navigation = inspect_direct_links(pdf)
+    compile_seconds = round(time.monotonic() - compile_start, 3)
+    log(f"中文编译完成，耗时 {compile_seconds:.1f} 秒")
     titles = check_titles(pdf, None if args.original_layout else original_title, translated_title)
     bibliography_entries = verify_bibliography(baseline, pdf)
     compile_log = pdf.with_suffix(".log").read_text(encoding="utf-8", errors="replace")
     if re.search(r"Missing character:|There were undefined (?:references|citations)", compile_log):
         raise ValueError(f"中文编译存在缺字或未解析引用，日志：{pdf.with_suffix('.log')}")
-    print(f"中文 PDF 已编译：{pages} 页；正在核验引用和独立重建", flush=True)
+    log(f"中文 PDF 已编译：{pages} 页；正在核验引用和独立重建")
     original_inspection = inspect_pdf(work / "original.pdf")
     inspection = inspect_pdf(pdf)
     findings = []
@@ -1136,8 +1418,10 @@ def run(args, key):
         "bibliography_entries": bibliography_entries,
         "requests": translator.requests, "cache_hits": translator.hits,
         "reported_usage": translator.usage,
+        "glossary": translator.terms,
         "seconds": {"download_and_baseline": download_and_baseline_seconds,
-                    "translation": translation_seconds},
+                    "translation": translation_seconds,
+                    "chinese_compile": compile_seconds},
     }
     audit = {Path(path).relative_to(original).as_posix(): blocks
              for path, blocks in translator.audit.items()}
@@ -1164,9 +1448,10 @@ def run(args, key):
         extract(archive.read_bytes(), independent)
     else:
         shutil.copytree(translated, independent)
-    print("从独立目录重建并逐页比较", flush=True)
+    log("从独立目录重建并逐页比较")
     if checksum_tree(independent) != checksum_tree(translated):
         raise ValueError("ZIP 独立解压后哈希不匹配")
+    verification_start = time.monotonic()
     rebuilt, rebuilt_pages = build(independent / relative_root, work / "rebuilt",
                                    work / "rebuild.log", independent, translation_engine)
     if rebuilt_pages != pages:
@@ -1177,18 +1462,24 @@ def run(args, key):
     rebuilt_renders = render_hashes(rebuilt, work / "rebuilt-render", renderer)
     if len(compiled_renders) != pages or compiled_renders != rebuilt_renders:
         raise ValueError("独立构建的逐页渲染与中文 PDF 不一致")
+    verification_seconds = round(time.monotonic() - verification_start, 3)
+    total_seconds = round(time.monotonic() - started, 3)
+    log(f"独立重建与逐页校验完成，耗时 {verification_seconds:.1f} 秒；总耗时 {total_seconds:.1f} 秒")
     report = work / "verification.json"
     report.write_text(json.dumps({
         "status": "needs-review", "findings": findings, "pages": inspection,
         "titles": titles, "navigation": navigation["links"], "bibliography_entries": bibliography_entries,
-        "render_sha256": compiled_renders, "total_seconds": round(time.monotonic() - started, 3),
+        "render_sha256": compiled_renders, "total_seconds": total_seconds,
+        "seconds": {"download_and_baseline": download_and_baseline_seconds,
+                    "translation": translation_seconds, "chinese_compile": compile_seconds,
+                    "verification": verification_seconds},
         "pdf_sha256": digest(pdf.read_bytes()),
         **({"zip_sha256": digest(archive.read_bytes())} if archive else {}),
     }, indent=2, ensure_ascii=False), encoding="utf-8")
     if args.strict:
         raise ValueError(f"验收未通过，产物保留在工作目录。报告：{report}")
-    print(f"自动核验完成，待复核事项：{'；'.join(findings)}", flush=True)
-    print(f"验收报告：{report}", flush=True)
+    log(f"自动核验完成，待复核事项：{'；'.join(findings)}")
+    log(f"验收报告：{report}")
     if archive:
         publish_file(archive, zip_destination)
         try:
@@ -1198,21 +1489,21 @@ def run(args, key):
             raise
     else:
         publish_file(pdf, destination)
-    print(f"PDF 已保存：{destination}", flush=True)
+    log(f"PDF 已保存：{destination}")
     if getattr(args, "zotero", False):
         paper_id = re.sub(r"v\d+$", "", identifier)
-        print("正在查找对应的 Zotero 条目并上传译文 PDF", flush=True)
+        log("正在查找对应的 Zotero 条目并上传译文 PDF")
         try:
             attachment_key, replaced = attach_to_zotero(
                 destination, paper_id, lookup["title"], getattr(args, "zotero_replace", False))
         except ZoteroDuplicate as duplicate:
-            print(f"Zotero 提醒：{duplicate}", flush=True)
+            log(f"Zotero 提醒：{duplicate}")
         except (RuntimeError, OSError, requests.RequestException) as error:
             # The translation itself is finished and saved; only the upload is missing.
-            print(f"Zotero 提醒：译文 PDF 已保存，但未能挂到 Zotero（{error}）", flush=True)
+            log(f"Zotero 提醒：译文 PDF 已保存，但未能挂到 Zotero（{error}）")
         else:
             suffix = f"，{replaced} 个旧译本已移入 Zotero 废纸篓" if replaced else ""
-            print(f"Zotero 附件已保存：{attachment_key}{suffix}", flush=True)
+            log(f"Zotero 附件已保存：{attachment_key}{suffix}")
 
 
 def main():
@@ -1242,6 +1533,10 @@ def main():
     parser.add_argument("--fetch-packages", action="store_true",
                         help="Tectonic 离线编译缺少宏包时，联网从 Tectonic 宏包库下载后重试（只下载宏包，论文源码仍在隔离环境中编译）")
     parser.add_argument("--tex-overlay", type=Path, help="可信的本地 TeX 依赖目录，不覆盖原稿")
+    parser.add_argument("--glossary", type=Path, action="append", default=[],
+                        help="专业术语文件，每行一个词；可重复传入")
+    parser.add_argument("--term", action="append", default=[],
+                        help="必须原样保留的专业术语；可重复传入")
     parser.add_argument("--save-source", action="store_true", help="额外保存 LaTeX 源码 ZIP")
     parser.add_argument("--zotero", action="store_true",
                         help="翻译完成后，通过 Zotero 本机 API 自动挂到对应论文条目")
@@ -1255,6 +1550,7 @@ def main():
         if args.max_requests is not None and args.max_requests < 0:
             raise ValueError("--max-requests 不能小于 0")
         config = {} if args.public_defaults else local_settings()
+        args.terms = merge_terms(config.get("glossary", []), args.term, read_files(args.glossary))
         args.output = args.output or Path(config.get("output") or default_output()).expanduser()
         if not args.pdftoppm and config.get("pdftoppm"):
             args.pdftoppm = Path(config["pdftoppm"])

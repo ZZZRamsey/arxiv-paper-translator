@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from .logging import log as write_log
 from .sandbox import find_executable
 
 CACHE = Path.home() / "Library/Caches/TectonicProject.Tectonic"
@@ -67,7 +68,7 @@ def run(tex, report):
         return result.returncode == 0
 
 
-def warm(report=print):
+def warm(report=write_log):
     """First use: fetch the format and the packages most papers need."""
     report("正在下载 TeX 基础宏包（仅首次，需要联网，通常 5–15 分钟，取决于网络）")
     # One package per document keeps an option clash in one from hiding the others.
@@ -102,7 +103,7 @@ def missing_files(log):
     return found
 
 
-def fetch(names, report=print):
+def fetch(names, report=write_log):
     """Download the named TeX files (and what the packages among them load)."""
     names = [name for name in names if NAME.fullmatch(name)]
     if not names:

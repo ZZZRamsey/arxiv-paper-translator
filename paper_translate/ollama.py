@@ -10,6 +10,7 @@ from urllib.parse import urlparse
 
 import requests
 
+from .logging import log
 PARALLEL = "OLLAMA_NUM_PARALLEL"
 # Without these, the runner's prompt cache grows until a 16 GB Mac swaps and
 # generation slows several-fold.
@@ -68,7 +69,7 @@ def text_only(url, model):
                                  capture_output=True, text=True, check=False)
         if created.returncode:
             return model
-        print(f"已创建不含视觉模块的翻译用模型 {name}", flush=True)
+        log(f"已创建不含视觉模块的翻译用模型 {name}")
     return name
 
 
@@ -80,7 +81,7 @@ def ensure_server(url, jobs):
     running = server_settings()
     if running is not None and suitable(running, jobs):
         return
-    print(f"正在以 {jobs} 路并行设置{'重启' if running is not None else '启动'} Ollama", flush=True)
+    log(f"正在以 {jobs} 路并行设置{'重启' if running is not None else '启动'} Ollama")
     for name, value in wanted.items():
         subprocess.run(["launchctl", "setenv", name, value], check=False)
     for pattern in ("Ollama.app/Contents/MacOS/Ollama", "ollama serve", "llama-server"):

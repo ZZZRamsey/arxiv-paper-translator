@@ -10,6 +10,7 @@ from urllib.parse import quote
 import requests
 
 
+from .logging import log
 class ZoteroLocalError(RuntimeError):
     """A local Zotero API operation could not be completed."""
 
@@ -80,8 +81,7 @@ class ZoteroLocal:
 
     def _authorize(self):
         # Zotero answers only after the user clicks its dialog, which can take a while.
-        print("请切换到 Zotero，在弹出的授权对话框中允许 arXiv Paper Translator 写入（等待最多 5 分钟）",
-              flush=True)
+        log("请切换到 Zotero，在弹出的授权对话框中允许 arXiv Paper Translator 写入（等待最多 5 分钟）")
         try:
             response = self.session.post(
                 self.base_url + "/local/authorize",

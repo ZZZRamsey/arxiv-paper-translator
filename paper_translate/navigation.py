@@ -5,6 +5,7 @@ from collections import defaultdict
 
 from pypdf import PdfReader
 
+from .logging import log
 HOOK = r"""
 \makeatletter
 \newcount\APT@occ
@@ -88,7 +89,7 @@ def build_with_returns(root, compile_once):
         raise ValueError("源码与保留文件 apt-citation-returns.tex 重名")
     previous = ""
     for attempt in range(5):
-        print(f"中文编译与引用定位：第 {attempt + 1} 轮", flush=True)
+        log(f"中文编译与引用定位：第 {attempt + 1} 轮")
         pdf, pages = compile_once()
         current = return_source(pdf)
         if current == previous:

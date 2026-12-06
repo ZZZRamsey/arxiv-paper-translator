@@ -15,6 +15,9 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import regex as re
 import requests
 
+from .glossary import normalize_terms
+from .logging import log
+
 DEFAULT_MODEL = "deepseek/deepseek-chat"
 ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
 OPENAI_ENDPOINT = "https://api.openai.com/v1/chat/completions"
@@ -157,10 +160,16 @@ TCOLORBOX_OPTIONS = r"\\begin\{tcolorbox\}\s*" + BRACKET
 # ``\\thispagestyle{空}``), which XeTeX interprets as an undefined page style.
 # Keep the complete command opaque while still translating surrounding prose.
 PAGE_STYLE = r"\\(?:thispagestyle|pagestyle|pagenumbering)\s*" + GROUP
+# Bibliography directives are TeX metadata, even when they appear in a small
+# auxiliary journal sample that is otherwise treated as prose. Translating
+# ``\bibdata{...}`` makes the validator demand Chinese and can corrupt the
+# bibliography file name, so keep the complete command opaque.
+BIB_COMMAND = r"\\(?:bibliography|bibdata|bibstyle)\s*" + GROUP
 OPAQUE = re.compile(
     DEFINITIONS + r"(?:" + DEFINITION + r"|" + SUBFLOAT + r")|"
     + TCOLORBOX_OPTIONS + r"|"
     + PAGE_STYLE + r"|"
+    + BIB_COMMAND + r"|"
     + r"(?P<comment>(?<!\\)%[^\n]*)|"
     r"(?P<env>\\begin\{(?P<name>" + ENV + r")\}[\s\S]*?\\end\{\g<name>\})|"
     r"\\(?:author|affiliation|institute|address|email|authorrunning|date|"
@@ -185,12 +194,13 @@ BRACKET_ONLY = re.compile(DEFINITIONS + BRACKET)
 # half-translated.
 IDENTIFIER = (r"\\(?:textit|textbf|emph|textsc|textsf|textrm)\s*\{[A-Za-z0-9.+-]+(?:\\_[A-Za-z0-9.+-]+)+\}|"
               r"(?<![\p{L}\d\\])[A-Za-z0-9]+(?:\\_[A-Za-z0-9]+)+(?![\p{L}\d])")
-MASK = re.compile(
+MASK_TEX = (
     DEFINITIONS + r"(?:" + DEFINITION + r"|" + SUBFLOAT + r")|"
     + INLINE_CODE + r"|" + MINTINLINE + r"|"
     + LAYOUT_ARGS + r"|"
     + TCOLORBOX_OPTIONS + r"|"
     + PAGE_STYLE + r"|"
+    + BIB_COMMAND + r"|"
     + NEWTHEOREM + r"|" + LANGUAGE_COMMAND + r"|" + FONT_DEFINITION + r"|"
     r"\\DeclareCaptionType\s*" + GROUP + r"|"
     r"\\(?:theoremstyle|selectlanguage)\*?\s*" + GROUP + r"|"
@@ -235,7 +245,11 @@ MASK = re.compile(
     # Preserve optional arguments for layout and formatting commands such as
     # ``\\makebox[\\linewidth][c]``.  If the brackets are left in prose, a
     # model can drop one and turn a valid document into a TeX syntax error.
-    r"\\[A-Za-z@]+\*?(?:\s*" + BRACKET + r")*|\\[^\n]|[{}&#_^~]|"
+    r"\\[A-Za-z@]+\*?(?:\s*" + BRACKET + r")*|\\[^\n]|[{}&#_^~]"
+)
+MASK_SYNTAX = re.compile(MASK_TEX)
+MASK = re.compile(
+    MASK_TEX + r"|"
     # Protect decimal version numbers embedded in identifiers (for example
     # ``RoboTwin2.0``), so a translation cannot split the version into two
     # pieces and move its trailing digit.
@@ -255,6 +269,10 @@ ESCAPE = dict(zip("\\{}%&#_$^~", (
     r"\textbackslash{}", r"\{", r"\}", r"\%", r"\&", r"\#", r"\_",
     r"\$", r"\textasciicircum{}", r"\textasciitilde{}",
 )))
+
+
+def escape_tex(text):
+    return "".join(ESCAPE.get(ch, ch) for ch in text)
 
 
 def decode_json_response(raw):
@@ -741,7 +759,7 @@ def parse_short_name(raw, title, abstract):
 
 class Translator:
     def __init__(self, key, model, cache, max_requests=500, local=None,
-                 chatgpt=None, openai=None):
+                 chatgpt=None, openai=None, terms=None):
         """`local` is an Ollama base URL; when set, nothing leaves this machine."""
         self.key = key
         self.model = model
@@ -762,6 +780,8 @@ class Translator:
         self.review = False
         self.title = ""
         self.glossary = dict(BASE_GLOSSARY)
+        self.terms = normalize_terms(terms)
+        self.term_signature = tuple(self.terms)
         self.cache = cache
         cache.mkdir(parents=True, exist_ok=True)
         self.max_requests = max_requests
@@ -786,8 +806,11 @@ class Translator:
                     break
             if self.stop.wait(delay):
                 raise RuntimeError(f"已停止 {self.provider} 请求")
+        term_note = ("\nUser supplied technical terms are protected by opaque placeholders. "
+                     "Restore them exactly; do not translate, spell-correct, or split them."
+                     if self.terms else "")
         messages = [
-            {"role": "system", "content": (system or PROMPT) + (
+            {"role": "system", "content": (system or PROMPT) + term_note + (
                 "\nDouble-check every placeholder before answering." if retry else ""
             )},
             {"role": "user", "content": text},
@@ -984,7 +1007,7 @@ class Translator:
                 + (f"\nPaper title: {self.title}" if self.title else "")
                 + ("\nUse these term translations: " + "; ".join(terms) if terms else ""))
 
-    def translate_local(self, text):
+    def _translate_local(self, text):
         source = text.strip()
         path = self.cache_path(text)
         try:
@@ -1043,13 +1066,17 @@ class Translator:
             except (requests.RequestException, OSError, ValueError) as error:
                 if attempt == 5:
                     raise ValueError(f"段落翻译失败 {path.stem[:12]}：{error}") from error
-                print(f"重试 {path.stem[:12]}（第 {attempt + 1} 次未通过：{error}）",
-                      file=sys.stderr, flush=True)
+                log(f"重试 {path.stem[:12]}（第 {attempt + 1} 次未通过：{error}）",
+                    file=sys.stderr)
                 # The next attempt may use the other masking, where token names differ.
                 feedback = (as_tags(token_feedback(core, result), pairs)
                             if result and attempt < 2 else "")
                 if self.stop.wait(1):
                     raise RuntimeError("已停止翻译") from error
+
+    def translate_local(self, text):
+        protected, replacements = self.protect_terms(text)
+        return self.restore_terms(self._translate_local(protected), replacements)
 
     def heading(self, inner, system, pairs):
         """Translate a heading or caption without its wrapping group."""
@@ -1138,8 +1165,8 @@ class Translator:
                         break
                 else:
                     answer = value
-                    print(f"片段保留原文（模型三次未给出有效译文）：{value[:60]}",
-                          file=sys.stderr, flush=True)
+                    log(f"片段保留原文（模型三次未给出有效译文）：{value[:60]}",
+                        file=sys.stderr)
                 translated[key] = answer
         else:
             raw = self.complete(json.dumps({"context": masked, "editable": selected}), system=instruction)
@@ -1156,12 +1183,44 @@ class Translator:
             spans[index] = prefix + value.strip() + suffix
         return "".join((f"[[[T{i - 1}]]]" if i else "") + part for i, part in enumerate(spans))
 
+    def protect_terms(self, text):
+        """Protect user terms in prose while leaving LaTeX syntax untouched."""
+        if not self.terms:
+            return text, {}
+        alternatives = "|".join(re.escape(term) for term in sorted(self.terms, key=len, reverse=True))
+        pattern = re.compile(
+            r"(?<![\p{L}\d])(?:" + alternatives + r")(?![\p{L}\d])"
+        )
+        replacements = {}
+        def replace(match):
+            index = len(replacements)
+            marker = f"__ARXIV_TRANSLATOR_TERM_{index}__"
+            replacements[marker] = match.group(0)
+            return r"\texttt{" + marker + "}"
+        parts = []
+        cursor = 0
+        for match in MASK_SYNTAX.finditer(text):
+            if match.start() > cursor:
+                parts.append(pattern.sub(replace, text[cursor:match.start()]))
+            parts.append(match.group(0))
+            cursor = match.end()
+        if cursor < len(text):
+            parts.append(pattern.sub(replace, text[cursor:]))
+        return "".join(parts), replacements
+
+    @staticmethod
+    def restore_terms(text, replacements):
+        for marker, term in replacements.items():
+            text = text.replace(r"\texttt{" + marker + "}", term)
+            text = text.replace(marker, term)
+        return text
+
     def cache_path(self, text):
         # The local strategy caches final LaTeX, under its own prompt, glossary and mode.
-        strategy = ([LOCAL_PROMPT, self.title, self.glossary, self.review]
+        strategy = ([LOCAL_PROMPT, self.title, self.glossary, self.review, self.term_signature]
                     if self.is_local else PROMPT)
         fingerprint = hashlib.sha256(json.dumps(
-            [4, self.provider, self.model, strategy, text.strip()], ensure_ascii=False
+            [5, self.provider, self.model, strategy, self.term_signature, text.strip()], ensure_ascii=False
         ).encode()).hexdigest()
         return self.cache / (fingerprint + ".txt")
 
@@ -1184,9 +1243,9 @@ class Translator:
     def with_spacing(text, result):
         return text[:len(text) - len(text.lstrip())] + result + text[len(text.rstrip()):]
 
-    def translate(self, text):
+    def _translate(self, text):
         if self.is_local:
-            return self.translate_local(text)
+            return self._translate_local(text)
         masked, saved = mask(text.strip())
         path = self.cache_path(text)
         cached = self.cached(path, saved, masked)
@@ -1208,10 +1267,28 @@ class Translator:
                 if self.stop.wait(2 ** attempt + random.random()):
                     raise RuntimeError("已停止翻译") from error
 
+    def translate(self, text):
+        protected, replacements = self.protect_terms(text)
+        return self.restore_terms(self._translate(protected), replacements)
+
+    def translate_title(self, plain_title):
+        """Translate a plain-text fallback title (e.g. from arXiv metadata) for macro-only \\title."""
+        source = escape_tex(re.sub(r"\s+", " ", (plain_title or "").strip()))
+        if not source or not re.search(r"[A-Za-z]{2}", source):
+            raise ValueError("未检测到中文标题")
+        result = (self.translate_local(source) if self.is_local else self.translate(source)).strip()
+        if not source.rstrip().endswith((".", "。")):
+            result = result.rstrip("。.")
+        if not re.search(r"\p{Han}", result):
+            raise ValueError("未检测到中文标题")
+        return result
+
     def translate_batch(self, texts):
         if self.is_local:
             # One paragraph per request: a small model loses items in JSON batches.
             return {text: self.translate_local(text) for text in texts}
+        if self.terms:
+            return {text: self.translate(text) for text in texts}
         output, misses = {}, {}
         for text in texts:
             masked, saved = mask(text.strip())
@@ -1252,7 +1329,7 @@ class Translator:
         texts = dict.fromkeys(part for pieces in plans.values() for part, active in pieces if active)
         if not texts:
             raise ValueError("没有找到可翻译文本")
-        print(f"翻译 {len(texts)} 个文本块，模型 {self.model}", flush=True)
+        log(f"翻译 {len(texts)} 个文本块，模型 {self.model}，热词 {len(self.terms)} 个")
         batches, current, size = [], [], 0
         for part in texts:
             if len(part) > 12000:
@@ -1274,8 +1351,8 @@ class Translator:
                         batch = future.result()
                         texts.update(batch)
                         done += len(batch)
-                    print(f"翻译 {done}/{len(texts)} 块 · 请求 {self.requests} · "
-                          f"缓存 {self.hits} · 待处理批次 {len(pending)}", flush=True)
+                    log(f"翻译 {done}/{len(texts)} 块 · 请求 {self.requests} · "
+                        f"缓存 {self.hits} · 待处理批次 {len(pending)}")
             except BaseException:
                 self.stop.set()
                 for future in pending:

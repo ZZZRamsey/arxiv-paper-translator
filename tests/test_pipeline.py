@@ -57,6 +57,34 @@ class SourceTests(unittest.TestCase):
 
 
 class TranslationTests(unittest.TestCase):
+    def test_user_terms_are_restored_exactly_and_change_cache_key(self):
+        with tempfile.TemporaryDirectory() as temp:
+            translator = Translator("test", "test", Path(temp), terms=["Transformer", "PyTorch"])
+            source = "We use Transformer with PyTorch."
+            protected, replacements = translator.protect_terms(source)
+            self.assertIn(r"\texttt{__ARXIV_TRANSLATOR_TERM_0__}", protected)
+            self.assertEqual(replacements, {
+                "__ARXIV_TRANSLATOR_TERM_0__": "Transformer",
+                "__ARXIV_TRANSLATOR_TERM_1__": "PyTorch",
+            })
+            with patch.object(translator, "complete",
+                              return_value="我们使用 [[[T0]]]Transformer[[[T1]]] 和 [[[T2]]]PyTorch[[[T3]]]。"):
+                # The model response is intentionally shaped like a protected response;
+                # the final result must contain the user's exact terms without TeX wrappers.
+                result = translator.translate(source)
+            self.assertIn("Transformer", result)
+            self.assertIn("PyTorch", result)
+            self.assertNotIn("\\texttt", result)
+            self.assertNotEqual(translator.cache_path(source),
+                                Translator("test", "test", Path(temp), terms=[]).cache_path(source))
+
+    def test_user_terms_are_applied_to_local_translation(self):
+        with tempfile.TemporaryDirectory() as temp:
+            translator = Translator("", "test", Path(temp), local="http://127.0.0.1:11434",
+                                    terms=["LoRA"])
+            with patch.object(translator, "complete", return_value="我们使用 [[[T0]]]LoRA[[[T1]]]。"):
+                self.assertIn("LoRA", translator.translate("We use LoRA."))
+
     def test_openai_backend_uses_openai_compatible_endpoint(self):
         response = Mock(ok=True)
         response.json.return_value = {
@@ -361,6 +389,62 @@ class TranslationTests(unittest.TestCase):
                 post.return_value.json.return_value["done_reason"] = "length"
                 with self.assertRaises(ValueError):
                     translator.complete("Local text.")
+
+    def test_protect_terms_skips_latex_syntax_and_preserves_special_terms(self):
+        with tempfile.TemporaryDirectory() as temp:
+            translator = Translator(
+                "", "model", Path(temp),
+                terms=["Transformer", "LoRA", "PyTorch", "C++", "GPT-4o"],
+            )
+            source = (
+                r"\section{The Transformer and GPT-4o} "
+                r"We use PyTorch-based C++ code, Transformers, "
+                r"\cite{LoRA-2021}, \includegraphics{PyTorch-fig.pdf}, "
+                r"$x_{\text{Transformer}}$, % Transformer comment"
+            )
+            protected, replacements = translator.protect_terms(source)
+            self.assertIn(r"\cite{LoRA-2021}", protected)
+            self.assertIn(r"\includegraphics{PyTorch-fig.pdf}", protected)
+            self.assertIn(r"$x_{\text{Transformer}}$", protected)
+            self.assertIn("% Transformer comment", protected)
+            self.assertIn("Transformers", protected)
+            self.assertEqual(list(replacements.values()), ["Transformer", "GPT-4o", "PyTorch", "C++"])
+            self.assertEqual(translator.restore_terms(protected, replacements), source)
+
+    def test_translate_batch_uses_local_strategy_even_with_terms(self):
+        with tempfile.TemporaryDirectory() as temp:
+            translator = Translator(
+                "", "qwen3.5:9b", Path(temp),
+                local="http://127.0.0.1:11434",
+                terms=["Transformer"],
+            )
+            with patch.object(translator, "translate_local", return_value="本地译文") as local_fn, \
+                    patch.object(translator, "translate") as cloud_fn:
+                result = translator.translate_batch(["Transformer works."])
+                self.assertEqual(result, {"Transformer works.": "本地译文"})
+                local_fn.assert_called_once_with("Transformer works.")
+                cloud_fn.assert_not_called()
+
+    def test_translate_title_escapes_tex_and_supports_macro_only_bilingual_title(self):
+        with tempfile.TemporaryDirectory() as temp:
+            translator = Translator("", "model", Path(temp), terms=["VGGT", "Transformer"])
+            with patch.object(translator, "translate",
+                              return_value=r"VGGT：视觉几何基础 Transformer \& 评估。") as translate_fn:
+                result = translator.translate_title("VGGT: Visual Geometry Grounded Transformer & Eval")
+                self.assertEqual(result, r"VGGT：视觉几何基础 Transformer \& 评估")
+                translate_fn.assert_called_once_with(
+                    r"VGGT: Visual Geometry Grounded Transformer \& Eval"
+                )
+            original = "\\documentclass{article}\n\\title{\\themethod: \\themethodfull}\n\\begin{document}\nHi\n\\end{document}\n"
+            translated = original.replace("\\themethod: \\themethodfull", result)
+            combined = bilingual_title(original, translated)
+            self.assertIn(result, combined)
+            self.assertIn(r"\themethod: \themethodfull", combined)
+
+    def test_enable_xetex_translation_defines_pdfglyphtounicode_shim(self):
+        from paper_translate.cli import enable_xetex_translation
+        patched = enable_xetex_translation("\\documentclass{article}\n")
+        self.assertIn(r"\ifdefined\pdfglyphtounicode\else\def\pdfglyphtounicode#1#2{}\fi", patched)
 
 
 class PublicationTests(unittest.TestCase):

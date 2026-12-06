@@ -25,6 +25,8 @@ from . import texcache
 from .runtime import FROZEN, cli_command, default_output, support_dir
 from .sandbox import find_executable
 from .settings import CONFIG, local_settings, update_settings
+from .glossary import merge as merge_terms, normalize_terms
+from .logging import log
 from .source import normalize, lock_version, fetch, extract
 from .cli import root_candidates, locate_root
 from .translate import DEFAULT_MODEL, LOCAL_HOST, LOCAL_MODEL, OPENAI_ENDPOINT
@@ -34,8 +36,8 @@ from .zotero import attach_pdf as attach_to_zotero
 PAGE = Path(__file__).with_name("web.html")
 TOKEN = secrets.token_urlsafe(24)
 FONTS = ("Songti SC", "Kaiti SC", "Heiti SC", "PingFang SC", "Hiragino Sans GB", "STSong", "STKaiti")
-RESULT = re.compile(r"^PDF 已保存：(.+)$")
-REPORT = re.compile(r"^验收报告：(.+)$")
+RESULT = re.compile(r"^(?:\[\d{2}:\d{2}:\d{2}\]\s+)?PDF 已保存：(.+)$")
+REPORT = re.compile(r"^(?:\[\d{2}:\d{2}:\d{2}\]\s+)?验收报告：(.+)$")
 
 
 class Job:
@@ -199,6 +201,7 @@ def describe():
         "models": {"openrouter": os.getenv("OPENROUTER_MODEL") or DEFAULT_MODEL,
                    "openai": os.getenv("OPENAI_MODEL") or config.get("openai_model") or "gpt-4o-mini",
                    "local": os.getenv("OLLAMA_MODEL") or config.get("local_model") or LOCAL_MODEL},
+        "glossary": config.get("glossary", []),
         "local_model_source": ("环境变量 OLLAMA_MODEL" if os.getenv("OLLAMA_MODEL")
                                else "本机配置 local.json 的 local_model" if config.get("local_model")
                                else "程序内置默认值"),
@@ -254,6 +257,11 @@ def start(form):
     model = str(form.get("model") or "").strip()
     if model and engine != "chatgpt":
         arguments += ["--model", model]
+    terms = normalize_terms([form.get("glossary", "")])
+    if "glossary" in form:
+        update_settings({"glossary": terms or None})
+    for term in terms:
+        arguments += ["--term", term]
     for name in ("original_layout", "texlive", "save_source", "zotero", "zotero_replace", "strict",
                  "fetch_packages"):
         if form.get(name):
@@ -310,6 +318,8 @@ def save_settings(form):
         changes["openai"] = True if form["engine"] == "openai" else None
     if "local_model" in form:
         changes["local_model"] = str(form["local_model"] or "").strip() or None
+    if "glossary" in form:
+        changes["glossary"] = normalize_terms([form["glossary"]]) or None
     update_settings(changes)
     return describe()
 
@@ -475,7 +485,7 @@ def main():
     except OSError as error:
         parser.exit(1, f"错误：无法监听端口 {args.port}（{error}），可用 --port 换一个\n")
     address = f"http://127.0.0.1:{server.server_address[1]}"
-    print(f"界面已启动：{address}（Ctrl+C 退出）", flush=True)
+    log(f"界面已启动：{address}（Ctrl+C 退出）")
     if not args.no_browser:
         threading.Timer(0.3, webbrowser.open, [address]).start()
     if args.exit_with_parent:

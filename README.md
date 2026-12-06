@@ -73,7 +73,7 @@ OPENAI_API_KEY="你的 API Key" .venv/bin/python -m paper_translate 2511.20785v3
 .venv/bin/python -m paper_translate.web
 ~~~
 
-重新 `pip install .` 后也可以直接运行 `arxiv-translate-ui`。界面里可以粘贴 arXiv 编号或链接，切换 OpenRouter、OpenAI API、Ollama、ChatGPT 四种翻译引擎，选择保存位置和各项开关，并查看实时进度与日志。界面只是命令行的一层表单，页面下方会显示等价的 `arxiv-translate` 命令。服务只监听本机，同一时间运行一个翻译任务；`--port` 可换端口，`--no-browser` 不自动打开浏览器。
+重新 `pip install .` 后也可以直接运行 `arxiv-translate-ui`。界面里可以粘贴 arXiv 编号或链接，切换 OpenRouter、OpenAI API、Ollama、ChatGPT 四种翻译引擎，填写会原样保留的专业术语，选择保存位置和各项开关，并查看带时间的实时进度与日志。术语会缓存到本机，也可以从文本文件导入或导出。界面只是命令行的一层表单，页面下方会显示等价的 `arxiv-translate` 命令。服务只监听本机，同一时间运行一个翻译任务；`--port` 可换端口，`--no-browser` 不自动打开浏览器。
 
 ### 2. 翻译一篇论文
 
@@ -125,6 +125,15 @@ arxiv-translate 2511.20785v3 --chatgpt ./translation-queue --original-layout --t
 
 `--original-layout` 保留模板自身的标题、行号和引用样式，译文仍由原始 LaTeX 模板排版。中文换行和浮动体分页可能与英文不同。`--texlive` 通过本机 TeX Live 的 PDFLaTeX 编译英文基线，通过 XeLaTeX 编译中文，并在需要时运行 BibTeX。
 
+专业术语可以在界面“翻译设置”的输入框中填写，每行一个，也可以用命令行传入：
+
+~~~bash
+arxiv-translate 2503.09516 --term Transformer --term LoRA
+arxiv-translate 2503.09516 --glossary ./computer-terms.txt
+~~~
+
+术语在翻译前会被占位符保护，译文生成后原样恢复。每条日志带有本地时间；完成后 `provenance.json` 和 `verification.json` 会记录下载、翻译、中文编译和独立校验的耗时。
+
 ## 常用参数
 
 | 参数 | 用途 |
@@ -141,6 +150,8 @@ arxiv-translate 2511.20785v3 --chatgpt ./translation-queue --original-layout --t
 | `--font NAME` | 指定已安装的中文字体 |
 | `--root FILE` | 多个根 TeX 文件无法自动区分时，指定源码包内的相对路径 |
 | `--tex-overlay DIR` | 加载可信的本地宏包目录，不覆盖原稿文件 |
+| `--term TERM` | 指定必须原样保留的专业术语，可重复传入 |
+| `--glossary FILE` | 从 UTF-8 文本文件读取专业术语，每行一个，可重复传入 |
 | `--pdftoppm PATH` | 手动指定 Poppler 的渲染程序 |
 | `--fetch-packages` | Tectonic 离线编译缺少宏包时，联网从 Tectonic 宏包库下载后重试；首次使用时自动下载基础宏包。论文源码仍在断网沙箱中编译 |
 | `--strict` | 如有待复核事项，返回非零状态，将产物保留在工作目录 |

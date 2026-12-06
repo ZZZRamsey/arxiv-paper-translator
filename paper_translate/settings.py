@@ -24,6 +24,9 @@ def local_settings():
             raise ValueError(f"本地配置字段 {name} 必须是字符串")
     if "openai" in data and not isinstance(data["openai"], bool):
         raise ValueError("本地配置字段 openai 必须是 true 或 false")
+    if "glossary" in data and (not isinstance(data["glossary"], list)
+                                or any(not isinstance(value, str) for value in data["glossary"])):
+        raise ValueError("本地配置字段 glossary 必须是字符串数组")
     overlays = data.get("tex_overlays", {})
     if not isinstance(overlays, dict) or any(not isinstance(value, str) for value in overlays.values()):
         raise ValueError("tex_overlays 必须是 arXiv 编号到路径的对象")

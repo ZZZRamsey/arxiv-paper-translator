@@ -1,4 +1,5 @@
 import json
+import io
 import os
 import stat
 import tempfile
@@ -67,6 +68,44 @@ class PackagingTests(unittest.TestCase):
                 self.assertEqual(json.loads(path.read_text()), {"local": True, "output": "/tmp/out"})
                 self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
                 self.assertEqual(settings.local_settings()["output"], "/tmp/out")
+
+    def test_glossary_settings_are_cached_and_validated(self):
+        from paper_translate import web
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "local.json"
+            with patch.object(settings, "CONFIG", path):
+                web.save_settings({"glossary": "Transformer\nLoRA, PyTorch; LoRA"})
+                self.assertEqual(settings.local_settings()["glossary"], ["Transformer", "LoRA", "PyTorch"])
+                with self.assertRaises(ValueError):
+                    path.write_text('{"glossary": "Transformer"}')
+                    settings.local_settings()
+
+    def test_timestamped_log_has_clock_prefix(self):
+        from paper_translate.logging import log
+        stream = io.StringIO()
+        log("阶段完成", file=stream)
+        self.assertRegex(stream.getvalue(), r"^\[\d{2}:\d{2}:\d{2}\] 阶段完成\n$")
+
+    def test_glossary_file_is_utf8_and_deduplicated(self):
+        from paper_translate.glossary import read_files
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "terms.txt"
+            path.write_text("Transformer\nLoRA, PyTorch\nTransformer\n", encoding="utf-8")
+            self.assertEqual(read_files([path]), ["Transformer", "LoRA", "PyTorch"])
+
+    def test_web_start_passes_terms_to_cli(self):
+        from paper_translate import web
+        with tempfile.TemporaryDirectory() as temp, patch.object(web, "describe", return_value={
+                "has_key": True, "openai_has_key": False, "openai_official": False,
+                "openai_base_url": "http://127.0.0.1:11434/v1"}), \
+                patch.object(web, "Job") as job:
+            web.State.job = None
+            web.start({"paper": "2503.09516", "engine": "openrouter",
+                       "output": temp, "glossary": "Transformer\nLoRA, PyTorch"})
+            command = job.call_args.args[0]
+            self.assertEqual(command[command.index("--term"):],
+                             ["--term", "Transformer", "--term", "LoRA", "--term", "PyTorch"])
+            web.State.job = None
 
     def test_bundled_tools_win_over_the_system_copy(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -147,6 +186,12 @@ class PackagingTests(unittest.TestCase):
             destination.write_bytes(b"stale PDF")
             publish_file(source, destination)
             self.assertEqual(destination.read_bytes(), b"new PDF")
+
+    def test_web_job_patterns_match_timestamped_logs(self):
+        from paper_translate import web
+        self.assertEqual(web.RESULT.match("[15:42:08] PDF 已保存：/tmp/a.pdf")[1], "/tmp/a.pdf")
+        self.assertEqual(web.RESULT.match("PDF 已保存：/tmp/a.pdf")[1], "/tmp/a.pdf")
+        self.assertEqual(web.REPORT.match("[15:42:08] 验收报告：/tmp/r.json")[1], "/tmp/r.json")
 
 
 if __name__ == "__main__":

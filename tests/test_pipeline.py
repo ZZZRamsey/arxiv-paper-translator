@@ -425,6 +425,59 @@ class TranslationTests(unittest.TestCase):
                 local_fn.assert_called_once_with("Transformer works.")
                 cloud_fn.assert_not_called()
 
+    def test_batch_keeps_json_batching_with_user_terms(self):
+        with tempfile.TemporaryDirectory() as temp:
+            translator = Translator("test", "model", Path(temp), terms=["Transformer", "LoRA"])
+            first, second = "We train Transformer.", "We apply LoRA."
+            payload = '{"0": "我们训练 [[[T0]]]。", "1": "我们应用 [[[T0]]]。"}'
+            with patch.object(translator, "complete", return_value=payload) as complete:
+                result = translator.translate_batch([first, second])
+                self.assertEqual(result, {first: "我们训练 Transformer。", second: "我们应用 LoRA。"})
+                complete.assert_called_once()
+
+    def test_remote_retry_gives_specific_token_feedback_and_polishes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            translator = Translator("test", "model", Path(temp))
+            translator.title = "Agentic Video Search"
+            text = r"See Figure~\ref{fig:a} for agentic search \cite{b}."
+            with patch.object(translator, "complete", side_effect=[
+                "见图 [[[T0]]][[[T1]]]。",
+                "见图 . [[[T0]]][[[T1]]] 中的智能体搜索 [[[T2]]]。",
+            ]) as complete, patch.object(translator.stop, "wait", return_value=False):
+                result = translator.translate(text)
+            self.assertEqual(result, r"见图~\ref{fig:a} 中的智能体搜索 \cite{b}。")
+            first_system = complete.call_args_list[0].kwargs["system"]
+            second_system = complete.call_args_list[1].kwargs["system"]
+            self.assertIn("Paper title: Agentic Video Search", first_system)
+            self.assertIn("agentic search = 智能体搜索", first_system)
+            self.assertIn("left out [[[T2]]]", second_system)
+
+    def test_openai_backend_rejects_truncated_finish_reason(self):
+        response = Mock(ok=True)
+        response.json.return_value = {
+            "choices": [{"message": {"content": "截断的译文"}, "finish_reason": "length"}],
+        }
+        with tempfile.TemporaryDirectory() as temp, patch("requests.Session.post", return_value=response):
+            model = Translator("test-key", "served-model", Path(temp),
+                               openai="http://vllm.example/v1")
+            with self.assertRaises(ValueError):
+                model.complete("Translate this.")
+
+    def test_translate_all_schedules_longest_batches_first(self):
+        with tempfile.TemporaryDirectory() as temp:
+            translator = Translator("", "qwen3.5:9b", Path(temp), local="http://127.0.0.1:11434")
+            short_p = "Short paragraph."
+            long_p = "Long paragraph with much more content to translate first."
+            seen = []
+
+            def fake_batch(batch):
+                seen.append(batch[0])
+                return {part: "中文译文。" for part in batch}
+
+            with patch.object(translator, "translate_batch", side_effect=fake_batch):
+                translator.translate_all({Path("main.tex"): (f"{short_p}\n\n{long_p}", False, False)}, jobs=1)
+            self.assertEqual(seen, [long_p, short_p])
+
     def test_translate_title_escapes_tex_and_supports_macro_only_bilingual_title(self):
         with tempfile.TemporaryDirectory() as temp:
             translator = Translator("", "model", Path(temp), terms=["VGGT", "Transformer"])
